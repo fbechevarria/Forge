@@ -87,10 +87,13 @@ fun SlicerScreen(
 
     val slotColors = (0..3).map { idx ->
         val printerHex = slots
-            .firstOrNull { it.slotId == idx + 1 }
+            .firstOrNull { it.slotId == idx + 1 && it.hasFilament }
             ?.materialColor
+            ?.ifBlank { null }
         val modelHex = state.parts.firstOrNull { it.toolhead == idx && !it.sourceColorHex.isNullOrBlank() }?.sourceColorHex
-        parseToolColor(modelHex ?: printerHex, idx)
+        // Always render using the Creator 5's actual loaded toolhead color when connected;
+        // fall back to the .3mf color only if the printer is offline.
+        parseToolColor(printerHex ?: modelHex, idx)
     }
 
     Box(modifier = Modifier.fillMaxSize()) {
