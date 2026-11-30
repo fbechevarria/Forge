@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Creator 5 4-Toolhead indicator dots (T0–T3) above hotend -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M39,26 m-2.6,0 a2.6,2.6 0 1,0 5.2,0 a2.6,2.6 0 1,0 -5.2,0" />
+    <path
+        android:fillColor="#38BDF8"
+        android:pathData="M49,26 m-2.6,0 a2.6,2.6 0 1,0 5.2,0 a2.6,2.6 0 1,0 -5.2,0" />
+    <path
+        android:fillColor="#FF6B35"
+        android:pathData="M59,26 m-2.6,0 a2.6,2.6 0 1,0 5.2,0 a2.6,2.6 0 1,0 -5.2,0" />
+    <path
+        android:fillColor="#94A3B8"
+        android:pathData="M69,26 m-2.6,0 a2.6,2.6 0 1,0 5.2,0 a2.6,2.6 0 1,0 -5.2,0" />
+
+    <!-- Stylized 3D Printer Hotend / Nozzle body -->
+    <path
+        android:fillColor="#E2E8F0"
+        android:pathData="M42,33 L66,33 L66,44 L59,51 L59,55 L54,60 L49,55 L49,51 L42,44 Z" />
+
+    <!-- Hotend heat-break cooling fins -->
+    <path
+        android:fillColor="#64748B"
+        android:pathData="M44,36 L64,36 L64,38.5 L44,38.5 Z" />
+    <path
+        android:fillColor="#64748B"
+        android:pathData="M44,41 L64,41 L64,43.5 L44,43.5 Z" />
+
+    <!-- Glowing molten nozzle tip -->
+    <path
+        android:fillColor="#FF6B35"
+        android:pathData="M49,54 L59,54 L54,60 Z" />
+
+    <!-- Extruded 3D sliced layers forming an isometric 'Forge' pedestal -->
+    <path
+        android:fillColor="#FF6B35"
+        android:pathData="M34,63 L74,63 L77,67.5 L31,67.5 Z" />
+    <path
+        android:fillColor="#FB923C"
+        android:pathData="M30,70.5 L78,70.5 L81,75 L27,75 Z" />
+    <path
+        android:fillColor="#38BDF8"
+        android:pathData="M26,78 L82,78 L84,82 L24,82 Z" />
+</vector>
+

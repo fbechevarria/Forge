@@ -1,0 +1,50 @@
+{
+  "version": 2,
+  "name": "FlashForge Creator 5",
+  "inherits": "fdmprinter",
+  "metadata": {
+    "visible": true,
+    "author": "Forge",
+    "manufacturer": "FlashForge",
+    "machine_extruder_trains": {
+      "0": "creator5_extruder_0",
+      "1": "creator5_extruder_1",
+      "2": "creator5_extruder_2",
+      "3": "creator5_extruder_3"
+    }
+  },
+  "overrides": {
+    "machine_name": { "default_value": "FlashForge Creator 5" },
+    "machine_width": { "default_value": 256 },
+    "machine_depth": { "default_value": 256 },
+    "machine_height": { "default_value": 256 },
+    "machine_heated_bed": { "default_value": true },
+    "machine_center_is_zero": { "default_value": false },
+    "machine_extruder_count": { "default_value": 4 },
+    "machine_gcode_flavor": { "default_value": "Marlin" },
+    "relative_extrusion": { "default_value": true },
+    "machine_max_feedrate_x": { "default_value": 600 },
+    "machine_max_feedrate_y": { "default_value": 600 },
+    "machine_max_feedrate_z": { "default_value": 20 },
+    "machine_max_feedrate_e": { "default_value": 30 },
+    "machine_max_acceleration_x": { "default_value": 20000 },
+    "machine_max_acceleration_y": { "default_value": 20000 },
+    "machine_max_acceleration_z": { "default_value": 300 },
+    "machine_max_acceleration_e": { "default_value": 5000 },
+    "machine_max_jerk_xy": { "default_value": 9 },
+    "machine_max_jerk_z": { "default_value": 3 },
+    "machine_max_jerk_e": { "default_value": 2.5 },
+    "retraction_enable": { "default_value": true },
+    "retraction_amount": { "default_value": 0.8 },
+    "retraction_speed": { "default_value": 30 },
+    "material_flow": { "default_value": 98 },
+    "prime_tower_enable": { "default_value": false },
+    "adhesion_type": { "default_value": "skirt" },
+    "machine_start_gcode": {
+      "default_value": ";start_gcode\nM140 S{material_bed_temperature_layer_0}\nM106 P101 S0 ; L+R_PLA_Turbo_Fan_0-255\nM106 P2 S0 ; Center_Fresh_Air_Input_Fan\nM191 S0 ; Chamber temp\nM106 S0 ; Model_Fan\nM106 P3 S0 ; Filter_Unit_Fan\nM104 S{material_print_temperature_layer_0}\nG90\nM83\nG1 Z5 F2400\nT{initial_extruder_nr}\nM109 S{material_print_temperature_layer_0} T{initial_extruder_nr}\nG1 X256 Y0 Z0.2 F6000\nG1 E5 F300\nG1 X216 E10 F300\n;start_gcode end\nG90\nG21\nM83\n"
+    },
+    "machine_end_gcode": {
+      "default_value": ";end_gcode\nG1 X150 Y150 E-1.2 F12000\n"
+    }
+  }
+}

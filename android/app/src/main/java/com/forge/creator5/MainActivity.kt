@@ -1,0 +1,197 @@
+package com.forge.creator5
+
+import android.net.Uri
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.viewModels
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Explore
+import androidx.compose.material.icons.filled.Layers
+import androidx.compose.material.icons.filled.Print
+import androidx.compose.material3.Icon
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.zIndex
+import com.forge.creator5.lan.MaterialMappingEntry
+import com.forge.creator5.ui.ForgeTheme
+import com.forge.creator5.ui.ModelBrowserScreen
+import com.forge.creator5.ui.PrinterDashboardScreen
+import com.forge.creator5.ui.PrinterViewModel
+import com.forge.creator5.ui.SlicerScreen
+import com.forge.creator5.ui.SlicerViewModel
+
+class MainActivity : ComponentActivity() {
+
+    private val printerViewModel: PrinterViewModel by viewModels()
+    private val slicerViewModel: SlicerViewModel by viewModels()
+
+    private val pickGcodeLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            printerViewModel.uploadFileUri(uri)
+        }
+    }
+
+    private val pickModelLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            slicerViewModel.importModelUri(uri)
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContent {
+            ForgeTheme {
+                var selectedTab by rememberSaveable { mutableIntStateOf(0) }
+                var hasOpenedBrowser by rememberSaveable { mutableStateOf(false) }
+                val printerState by printerViewModel.uiState.collectAsState()
+                val slicerState by slicerViewModel.uiState.collectAsState()
+
+                // Keep Slicer part toolheads synced to loaded Creator 5 filament slots
+                LaunchedEffect(printerState.detail?.matlStationInfo, slicerState.parts.size) {
+                    slicerViewModel.syncLoadedToolheads(printerState.detail)
+                }
+
+                if (selectedTab == 1 && !hasOpenedBrowser) {
+                    hasOpenedBrowser = true
+                }
+
+                Scaffold(
+                    bottomBar = {
+                        NavigationBar {
+                            NavigationBarItem(
+                                selected = selectedTab == 0,
+                                onClick = { selectedTab = 0 },
+                                icon = { Icon(Icons.Default.Print, contentDescription = "Printer") },
+                                label = { Text("Printer") }
+                            )
+                            NavigationBarItem(
+                                selected = selectedTab == 1,
+                                onClick = { selectedTab = 1 },
+                                icon = { Icon(Icons.Default.Explore, contentDescription = "Browse") },
+                                label = { Text("Browse") }
+                            )
+                            NavigationBarItem(
+                                selected = selectedTab == 2,
+                                onClick = { selectedTab = 2 },
+                                icon = { Icon(Icons.Default.Layers, contentDescription = "Slicer") },
+                                label = { Text("Slicer") }
+                            )
+                        }
+                    }
+                ) { innerPadding ->
+                    Box(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
+                        // Keep the Browse WebView mounted once opened so scroll position,
+                        // current page, and history never reload when switching tabs.
+                        if (hasOpenedBrowser) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .zIndex(if (selectedTab == 1) 1f else -1f)
+                                    .alpha(if (selectedTab == 1) 1f else 0f)
+                            ) {
+                                ModelBrowserScreen(
+                                    isVisible = selectedTab == 1,
+                                    onModelDownloaded = { downloadedFile ->
+                                        slicerViewModel.importDownloadedFile(downloadedFile)
+                                        selectedTab = 2 // Jump straight to Slicer 3D Build Plate!
+                                    }
+                                )
+                            }
+                        }
+
+                        if (selectedTab == 0) {
+                            Box(modifier = Modifier.fillMaxSize().zIndex(2f)) {
+                                PrinterDashboardScreen(
+                                    state = printerState,
+                                    onIpChange = printerViewModel::updateIp,
+                                    onSerialChange = printerViewModel::updateSerial,
+                                    onCheckCodeChange = printerViewModel::updateCheckCode,
+                                    onDiscover = printerViewModel::discoverPrinters,
+                                    onConnect = printerViewModel::connect,
+                                    onRefresh = printerViewModel::refreshNow,
+                                    onCameraLightChange = printerViewModel::setCameraLight,
+                                    onJobAction = printerViewModel::sendJobAction,
+                                    onClearPlatform = printerViewModel::clearPlatform,
+                                    onPreheat = printerViewModel::preheat,
+                                    onCooldown = printerViewModel::cooldownAll,
+                                    onSetSpeed = printerViewModel::setPrintSpeed,
+                                    onLoadPrinterFiles = printerViewModel::loadPrinterFiles,
+                                    onPrintStoredFile = printerViewModel::printStoredFile
+                                )
+                            }
+                        } else if (selectedTab == 2) {
+                            Box(modifier = Modifier.fillMaxSize().zIndex(2f)) {
+                                SlicerScreen(
+                                    state = slicerState,
+                                    printerDetail = printerState.detail,
+                                    onImportModel = { pickModelLauncher.launch(arrayOf("*/*")) },
+                                    onClearAll = slicerViewModel::clearParts,
+                                    onAssignToolhead = slicerViewModel::assignToolhead,
+                                    onRemovePart = slicerViewModel::removePart,
+                                    onQualityChange = slicerViewModel::setQuality,
+                                    onInfillChange = slicerViewModel::setInfill,
+                                    onSupportModeChange = slicerViewModel::setSupportMode,
+                                    onAdhesionChange = slicerViewModel::setAdhesion,
+                                    onViewportModeChange = slicerViewModel::setViewportMode,
+                                    onMaxVisibleLayerChange = slicerViewModel::setMaxVisibleLayer,
+                                    onRotateBy = slicerViewModel::rotateBy,
+                                    onScaleChange = slicerViewModel::setScalePercent,
+                                    onOffsetXChange = slicerViewModel::setOffsetX,
+                                    onOffsetYChange = slicerViewModel::setOffsetY,
+                                    onResetTransform = slicerViewModel::resetTransform,
+                                    onSlice = { slicerViewModel.startSlice(printerState.detail) },
+                                    onCancelSlice = slicerViewModel::cancelSlice,
+                                    onSendGcodeToPrinter = { file, printNow ->
+                                        val usedTools = slicerState.parts.map { it.toolhead }.distinct().sorted()
+                                        val slots = printerState.detail?.matlStationInfo?.slotInfos.orEmpty()
+                                        val mappings = usedTools.map { t ->
+                                            val slot = slots.firstOrNull { it.slotId == t + 1 }
+                                            val partColor = slicerState.parts
+                                                .firstOrNull { it.toolhead == t && !it.sourceColorHex.isNullOrBlank() }
+                                                ?.sourceColorHex
+                                            val slotColor = slot?.materialColor?.ifBlank { null } ?: partColor ?: "#FFFFFF"
+                                            MaterialMappingEntry(
+                                                toolId = t,
+                                                slotId = t + 1,
+                                                materialName = slot?.materialName?.ifBlank { "PLA" } ?: "PLA",
+                                                toolMaterialColor = partColor ?: slotColor,
+                                                slotMaterialColor = slotColor
+                                            )
+                                        }
+                                        selectedTab = 0
+                                        printerViewModel.uploadFileUri(
+                                            uri = Uri.fromFile(file),
+                                            materialMappings = mappings,
+                                            gcodeToolCnt = maxOf(1, usedTools.size),
+                                            printNowOverride = printNow
+                                        )
+                                    }
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

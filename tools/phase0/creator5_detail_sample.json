@@ -1,0 +1,97 @@
+{
+  "code": 0,
+  "detail": {
+    "autoShutdown": "close",
+    "autoShutdownTime": 0,
+    "camera": 1,
+    "cameraStreamUrl": "http://192.168.1.100:8080/?action=stream",
+    "chamberFanSpeed": 0,
+    "chamberTargetTemp": 0,
+    "chamberTemp": -80,
+    "coolingFanSpeed": 0,
+    "cumulativeFilament": 43.63199996948242,
+    "cumulativePrintTime": 819,
+    "currentPrintSpeed": 0,
+    "doorStatus": "open",
+    "errorCode": "",
+    "estimatedLeftLen": 0,
+    "estimatedLeftWeight": 0.0,
+    "estimatedRightLen": 0,
+    "estimatedRightWeight": 0.0,
+    "estimatedTime": 4939,
+    "externalFanStatus": "close",
+    "fillAmount": 0,
+    "firmwareVersion": "2.0.0",
+    "flashRegisterCode": "",
+    "internalFanStatus": "close",
+    "ipAddr": "192.168.1.100",
+    "leftFilamentType": "PLA",
+    "leftTargetTemp": 0,
+    "leftTemp": 24,
+    "lidar": 1,
+    "lightStatus": "close",
+    "location": "Group A",
+    "macAddr": "00:11:22:33:44:55",
+    "matlStationInfo": {
+      "currentLoadSlot": 0,
+      "currentSlot": 0,
+      "slotCnt": 4,
+      "slotInfos": [
+        {
+          "hasFilament": true,
+          "materialColor": "#FFFFFF",
+          "materialName": "PLA",
+          "slotId": 1
+        },
+        {
+          "hasFilament": false,
+          "materialColor": "",
+          "materialName": "",
+          "slotId": 2
+        },
+        {
+          "hasFilament": false,
+          "materialColor": "",
+          "materialName": "",
+          "slotId": 3
+        },
+        {
+          "hasFilament": true,
+          "materialColor": "#1B1B1B",
+          "materialName": "PLA",
+          "slotId": 4
+        }
+      ],
+      "stateAction": 5,
+      "stateStep": 0
+    },
+    "measure": "256X256X256",
+    "model": "Creator 5",
+    "name": "Creator 5",
+    "nozzleCnt": 4,
+    "nozzleModel": "0.4mm;0.4mm;0.4mm;0.4mm",
+    "nozzleStyle": 0,
+    "nozzleTargetTemps": [0, 0, 0, 0],
+    "nozzleTemps": [22, 24, 24, 24],
+    "pid": 40,
+    "platTargetTemp": 0,
+    "platTemp": 21,
+    "polarRegisterCode": "",
+    "printDuration": 5126,
+    "printFileName": "obj_1_quant_1_A_PLA_1h22m.gcode.3mf",
+    "printFileThumbUrl": "http://192.168.1.100:8898/getThum",
+    "printLayer": 429,
+    "printProgress": 0.0,
+    "printSpeedAdjust": 100,
+    "remainingDiskSpace": 5.04180908203125,
+    "rightFilamentType": "PLA",
+    "rightTargetTemp": 0,
+    "rightTemp": 22,
+    "status": "completed",
+    "targetPrintLayer": 429,
+    "tvoc": 0,
+    "zAxisCompensation": 0.0
+  },
+  "message": "Success"
+}
+

@@ -1,0 +1,350 @@
+package com.forge.creator5.slicer
+
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import kotlin.math.cos
+import kotlin.math.sin
+
+object StlUtils {
+
+    data class StlSummary(
+        val triangleCount: Int,
+        val bounds: BoundingBox,
+        val isBinary: Boolean
+    )
+
+    /**
+     * Inspects a binary or ASCII STL file for triangle count and 3D bounding box.
+     */
+    fun inspect(file: File): StlSummary {
+        val len = file.length()
+        if (len >= 84) {
+            val headerAndCount = ByteArray(84)
+            FileInputStream(file).use { it.read(headerAndCount) }
+            val triCount = ByteBuffer.wrap(headerAndCount, 80, 4)
+                .order(ByteOrder.LITTLE_ENDIAN)
+                .int
+            val expectedBinarySize = 84L + triCount.toLong() * 50L
+            if (triCount > 0 && expectedBinarySize == len) {
+                return inspectBinary(file, triCount)
+            }
+        }
+        return inspectAscii(file)
+    }
+
+    private fun inspectBinary(file: File, triCount: Int): StlSummary {
+        var minX = Float.POSITIVE_INFINITY
+        var minY = Float.POSITIVE_INFINITY
+        var minZ = Float.POSITIVE_INFINITY
+        var maxX = Float.NEGATIVE_INFINITY
+        var maxY = Float.NEGATIVE_INFINITY
+        var maxZ = Float.NEGATIVE_INFINITY
+
+        val triBuf = ByteArray(50)
+        val bb = ByteBuffer.wrap(triBuf).order(ByteOrder.LITTLE_ENDIAN)
+
+        BufferedInputStream(FileInputStream(file), 64 * 1024).use { input ->
+            input.skip(84)
+            repeat(triCount) {
+                var offset = 0
+                while (offset < 50) {
+                    val read = input.read(triBuf, offset, 50 - offset)
+                    if (read <= 0) break
+                    offset += read
+                }
+                if (offset == 50) {
+                    // 3 vertices start at bytes 12, 24, 36
+                    for (v in 0 until 3) {
+                        val base = 12 + v * 12
+                        val x = bb.getFloat(base)
+                        val y = bb.getFloat(base + 4)
+                        val z = bb.getFloat(base + 8)
+                        if (x < minX) minX = x
+                        if (y < minY) minY = y
+                        if (z < minZ) minZ = z
+                        if (x > maxX) maxX = x
+                        if (y > maxY) maxY = y
+                        if (z > maxZ) maxZ = z
+                    }
+                }
+            }
+        }
+
+        return StlSummary(
+            triangleCount = triCount,
+            bounds = safeBounds(minX, minY, minZ, maxX, maxY, maxZ),
+            isBinary = true
+        )
+    }
+
+    private fun inspectAscii(file: File): StlSummary {
+        var minX = Float.POSITIVE_INFINITY
+        var minY = Float.POSITIVE_INFINITY
+        var minZ = Float.POSITIVE_INFINITY
+        var maxX = Float.NEGATIVE_INFINITY
+        var maxY = Float.NEGATIVE_INFINITY
+        var maxZ = Float.NEGATIVE_INFINITY
+        var vertexCount = 0
+
+        file.bufferedReader().useLines { lines ->
+            for (raw in lines) {
+                val line = raw.trim()
+                if (line.startsWith("vertex ")) {
+                    val parts = line.split(Regex("\\s+"))
+                    if (parts.size >= 4) {
+                        val x = parts[1].toFloatOrNull() ?: continue
+                        val y = parts[2].toFloatOrNull() ?: continue
+                        val z = parts[3].toFloatOrNull() ?: continue
+                        if (x < minX) minX = x
+                        if (y < minY) minY = y
+                        if (z < minZ) minZ = z
+                        if (x > maxX) maxX = x
+                        if (y > maxY) maxY = y
+                        if (z > maxZ) maxZ = z
+                        vertexCount++
+                    }
+                }
+            }
+        }
+
+        return StlSummary(
+            triangleCount = vertexCount / 3,
+            bounds = safeBounds(minX, minY, minZ, maxX, maxY, maxZ),
+            isBinary = false
+        )
+    }
+
+    /**
+     * Writes triangles (flat array of 9 floats per triangle: v1x,v1y,v1z, v2x,v2y,v2z, v3x,v3y,v3z)
+     * as a compact binary STL file.
+     */
+    fun writeBinaryStl(outFile: File, headerText: String, triangles: FloatArray): BoundingBox {
+        val triCount = triangles.size / 9
+        var minX = Float.POSITIVE_INFINITY
+        var minY = Float.POSITIVE_INFINITY
+        var minZ = Float.POSITIVE_INFINITY
+        var maxX = Float.NEGATIVE_INFINITY
+        var maxY = Float.NEGATIVE_INFINITY
+        var maxZ = Float.NEGATIVE_INFINITY
+
+        val header = ByteArray(80)
+        val label = headerText.toByteArray(Charsets.US_ASCII)
+        System.arraycopy(label, 0, header, 0, minOf(label.size, 80))
+
+        val countBuf = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(triCount).array()
+        val triBuf = ByteBuffer.allocate(50).order(ByteOrder.LITTLE_ENDIAN)
+
+        BufferedOutputStream(FileOutputStream(outFile), 64 * 1024).use { out ->
+            out.write(header)
+            out.write(countBuf)
+
+            for (t in 0 until triCount) {
+                val base = t * 9
+                val x1 = triangles[base]; val y1 = triangles[base + 1]; val z1 = triangles[base + 2]
+                val x2 = triangles[base + 3]; val y2 = triangles[base + 4]; val z2 = triangles[base + 5]
+                val x3 = triangles[base + 6]; val y3 = triangles[base + 7]; val z3 = triangles[base + 8]
+
+                // Face normal (u x v)
+                val ux = x2 - x1; val uy = y2 - y1; val uz = z2 - z1
+                val vx = x3 - x1; val vy = y3 - y1; val vz = z3 - z1
+                val nx = uy * vz - uz * vy
+                val ny = uz * vx - ux * vz
+                val nz = ux * vy - uy * vx
+
+                triBuf.clear()
+                triBuf.putFloat(nx); triBuf.putFloat(ny); triBuf.putFloat(nz)
+                triBuf.putFloat(x1); triBuf.putFloat(y1); triBuf.putFloat(z1)
+                triBuf.putFloat(x2); triBuf.putFloat(y2); triBuf.putFloat(z2)
+                triBuf.putFloat(x3); triBuf.putFloat(y3); triBuf.putFloat(z3)
+                triBuf.putShort(0)
+                out.write(triBuf.array())
+
+                for (k in 0 until 3) {
+                    val x = triangles[base + k * 3]
+                    val y = triangles[base + k * 3 + 1]
+                    val z = triangles[base + k * 3 + 2]
+                    if (x < minX) minX = x
+                    if (y < minY) minY = y
+                    if (z < minZ) minZ = z
+                    if (x > maxX) maxX = x
+                    if (y > maxY) maxY = y
+                    if (z > maxZ) maxZ = z
+                }
+            }
+        }
+
+        return safeBounds(minX, minY, minZ, maxX, maxY, maxZ)
+    }
+
+    /**
+     * Streams a binary STL through (center -> scale -> rotate X/Y/Z -> drop Z=0 -> translate to bed X/Y)
+     * in O(1) memory, so CuraEngine slices at the exact orientation, scale, and position shown in 3D.
+     */
+    fun writeTransformedBinaryStl(
+        inFile: File,
+        outFile: File,
+        pivotX: Float,
+        pivotY: Float,
+        pivotZ: Float,
+        transform: PartTransform,
+        dropMinZ: Float,
+        bedCenterX: Float = 0f,
+        bedCenterY: Float = 0f
+    ): BoundingBox {
+        val summary = inspect(inFile)
+        if (!summary.isBinary) {
+            inFile.copyTo(outFile, overwrite = true)
+            return summary.bounds
+        }
+
+        val s = transform.scaleFactor
+        val rx = Math.toRadians(transform.rotX.toDouble())
+        val ry = Math.toRadians(transform.rotY.toDouble())
+        val rz = Math.toRadians(transform.rotZ.toDouble())
+        val cx = cos(rx).toFloat(); val sx = sin(rx).toFloat()
+        val cy = cos(ry).toFloat(); val sy = sin(ry).toFloat()
+        val cz = cos(rz).toFloat(); val sz = sin(rz).toFloat()
+
+        fun transformPoint(x: Float, y: Float, z: Float): Triple<Float, Float, Float> {
+            val px = (x - pivotX) * s
+            val py = (y - pivotY) * s
+            val pz = (z - pivotZ) * s
+
+            // Rotate X
+            val y1 = py * cx - pz * sx
+            val z1 = py * sx + pz * cx
+            // Rotate Y
+            val x2 = px * cy + z1 * sy
+            val z2 = -px * sy + z1 * cy
+            // Rotate Z
+            val x3 = x2 * cz - y1 * sz
+            val y3 = x2 * sz + y1 * cz
+
+            return Triple(
+                x3 + bedCenterX + transform.offsetX,
+                y3 + bedCenterY + transform.offsetY,
+                z2 - dropMinZ
+            )
+        }
+
+        val triCount = summary.triangleCount
+        val header = ByteArray(80)
+        val label = "Forge Transformed STL".toByteArray(Charsets.US_ASCII)
+        System.arraycopy(label, 0, header, 0, minOf(label.size, 80))
+        val countBuf = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(triCount).array()
+
+        val inTri = ByteArray(50)
+        val inBb = ByteBuffer.wrap(inTri).order(ByteOrder.LITTLE_ENDIAN)
+        val outBb = ByteBuffer.allocate(50).order(ByteOrder.LITTLE_ENDIAN)
+
+        var minX = Float.POSITIVE_INFINITY; var minY = Float.POSITIVE_INFINITY; var minZ = Float.POSITIVE_INFINITY
+        var maxX = Float.NEGATIVE_INFINITY; var maxY = Float.NEGATIVE_INFINITY; var maxZ = Float.NEGATIVE_INFINITY
+
+        BufferedInputStream(FileInputStream(inFile), 64 * 1024).use { input ->
+            input.skip(84)
+            BufferedOutputStream(FileOutputStream(outFile), 64 * 1024).use { out ->
+                out.write(header)
+                out.write(countBuf)
+
+                repeat(triCount) {
+                    var offset = 0
+                    while (offset < 50) {
+                        val r = input.read(inTri, offset, 50 - offset)
+                        if (r <= 0) break
+                        offset += r
+                    }
+                    if (offset == 50) {
+                        val (x1, y1, z1) = transformPoint(inBb.getFloat(12), inBb.getFloat(16), inBb.getFloat(20))
+                        val (x2, y2, z2) = transformPoint(inBb.getFloat(24), inBb.getFloat(28), inBb.getFloat(32))
+                        val (x3, y3, z3) = transformPoint(inBb.getFloat(36), inBb.getFloat(40), inBb.getFloat(44))
+
+                        val ux = x2 - x1; val uy = y2 - y1; val uz = z2 - z1
+                        val vx = x3 - x1; val vy = y3 - y1; val vz = z3 - z1
+                        val nx = uy * vz - uz * vy
+                        val ny = uz * vx - ux * vz
+                        val nz = ux * vy - uy * vx
+
+                        outBb.clear()
+                        outBb.putFloat(nx); outBb.putFloat(ny); outBb.putFloat(nz)
+                        outBb.putFloat(x1); outBb.putFloat(y1); outBb.putFloat(z1)
+                        outBb.putFloat(x2); outBb.putFloat(y2); outBb.putFloat(z2)
+                        outBb.putFloat(x3); outBb.putFloat(y3); outBb.putFloat(z3)
+                        outBb.putShort(0)
+                        out.write(outBb.array())
+
+                        for ((vxOut, vyOut, vzOut) in listOf(Triple(x1, y1, z1), Triple(x2, y2, z2), Triple(x3, y3, z3))) {
+                            if (vxOut < minX) minX = vxOut
+                            if (vyOut < minY) minY = vyOut
+                            if (vzOut < minZ) minZ = vzOut
+                            if (vxOut > maxX) maxX = vxOut
+                            if (vyOut > maxY) maxY = vyOut
+                            if (vzOut > maxZ) maxZ = vzOut
+                        }
+                    }
+                }
+            }
+        }
+
+        return safeBounds(minX, minY, minZ, maxX, maxY, maxZ)
+    }
+
+    /**
+     * Computes the transformed minimum Z across an assembly's combined bounding-box corners
+     * so the entire assembly drops cleanly onto Z = 0 on the Creator 5 build plate.
+     */
+    fun computeRotatedBounds(
+        combined: BoundingBox,
+        transform: PartTransform
+    ): BoundingBox {
+        val pivotX = (combined.minX + combined.maxX) / 2f
+        val pivotY = (combined.minY + combined.maxY) / 2f
+        val pivotZ = (combined.minZ + combined.maxZ) / 2f
+        val s = transform.scaleFactor
+
+        val rx = Math.toRadians(transform.rotX.toDouble())
+        val ry = Math.toRadians(transform.rotY.toDouble())
+        val rz = Math.toRadians(transform.rotZ.toDouble())
+        val cx = cos(rx).toFloat(); val sx = sin(rx).toFloat()
+        val cy = cos(ry).toFloat(); val sy = sin(ry).toFloat()
+        val cz = cos(rz).toFloat(); val sz = sin(rz).toFloat()
+
+        var minX = Float.POSITIVE_INFINITY; var minY = Float.POSITIVE_INFINITY; var minZ = Float.POSITIVE_INFINITY
+        var maxX = Float.NEGATIVE_INFINITY; var maxY = Float.NEGATIVE_INFINITY; var maxZ = Float.NEGATIVE_INFINITY
+
+        val xs = floatArrayOf(combined.minX, combined.maxX)
+        val ys = floatArrayOf(combined.minY, combined.maxY)
+        val zs = floatArrayOf(combined.minZ, combined.maxZ)
+        for (x in xs) for (y in ys) for (z in zs) {
+            val px = (x - pivotX) * s
+            val py = (y - pivotY) * s
+            val pz = (z - pivotZ) * s
+            val y1 = py * cx - pz * sx
+            val z1 = py * sx + pz * cx
+            val x2 = px * cy + z1 * sy
+            val z2 = -px * sy + z1 * cy
+            val x3 = x2 * cz - y1 * sz
+            val y3 = x2 * sz + y1 * cz
+            if (x3 < minX) minX = x3
+            if (y3 < minY) minY = y3
+            if (z2 < minZ) minZ = z2
+            if (x3 > maxX) maxX = x3
+            if (y3 > maxY) maxY = y3
+            if (z2 > maxZ) maxZ = z2
+        }
+        return safeBounds(minX, minY, minZ, maxX, maxY, maxZ)
+    }
+
+    private fun safeBounds(
+        minX: Float, minY: Float, minZ: Float,
+        maxX: Float, maxY: Float, maxZ: Float
+    ): BoundingBox {
+        if (!minX.isFinite()) return BoundingBox(0f, 0f, 0f, 0f, 0f, 0f)
+        return BoundingBox(minX, minY, minZ, maxX, maxY, maxZ)
+    }
+}
+

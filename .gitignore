@@ -1,0 +1,29 @@
+# Local secrets & environment
+.env
+.env.*
+!.env.example
+.toolchain/
+*.jks
+*.keystore
+keystore.properties
+android/keystore/
+*.gcode
+*.apk
+*.aab
+tools/phase0/*_report.json
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# Android / Gradle (for upcoming phases)
+.gradle/
+.kotlin/
+local.properties
+*.iml
+.idea/
+build/
+app/build/
+.cxx/
+
