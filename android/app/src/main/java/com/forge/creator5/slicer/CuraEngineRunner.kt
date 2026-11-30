@@ -15,9 +15,28 @@ class CuraEngineRunner(private val context: Context) {
 
     companion object {
         private val PROGRESS_RE = Regex("""Progress:.*?\s([0-9.]+)%""")
+        private val LOG_TIME_RE = Regex("""Print time \(s\):\s*(\d+)""")
+        private val LOG_FILAMENT_RE = Regex("""^;Filament used:\s*(.+)$""")
+        private val METERS_RE = Regex("""([0-9]+(?:\.[0-9]+)?)m""")
         private val TIME_RE = Regex("""^;TIME:(\d+)""")
         private val FILAMENT_RE = Regex("""^;Filament used:\s*([0-9.]+)m""")
         private val LAYER_COUNT_RE = Regex("""^;LAYER_COUNT:(\d+)""")
+        private val EXPLICIT_TOOL_RE = Regex("""\bT([0-3])\b""")
+
+        /**
+         * Canonical starting toolhead shared between CuraEngine CLI (`adhesion_extruder_nr`),
+         * `machine_start_gcode` (`T{initial_extruder_nr}`), and default support assignment.
+         * Uses the lowest assigned part toolhead so even with adhesion=none it matches CuraEngine.
+         */
+        fun primaryToolhead(config: SliceConfig): Int =
+            config.parts.minOfOrNull { it.toolhead.coerceIn(0, 3) } ?: 0
+
+        /** Sums per-extruder meter values from CuraEngine's `;Filament used: 0.41m, 0m, 1.02m` log line. */
+        fun parseLogFilamentMeters(line: String): Double? {
+            val payload = LOG_FILAMENT_RE.find(line)?.groupValues?.get(1) ?: return null
+            val sum = METERS_RE.findAll(payload).sumOf { it.groupValues[1].toDoubleOrNull() ?: 0.0 }
+            return sum.takeIf { it > 0.0 }
+        }
 
         /**
          * Pure helper (unit-testable on JVM) that builds the exact CuraEngine CLI arguments
@@ -39,55 +58,213 @@ class CuraEngineRunner(private val context: Context) {
                 "-j", File(definitionsDir, "creator5.def.json").absolutePath
             )
 
-            // Global print quality & bed settings
+            // IMPORTANT: CuraEngine CLI does NOT evaluate fdmprinter.def.json "value" expressions;
+            // every setting falls back to its static default_value. So we must pass the *leaf*
+            // settings the engine actually reads (e.g. infill_line_distance, support_top_distance,
+            // support_infill_extruder_nr, material_initial_print_temperature), not just parents.
+            val q = config.quality
             val activeMaterials = config.parts.map { config.toolheadMaterials[it.toolhead] ?: MaterialPreset.PLA }
             val bedTemp = activeMaterials.maxOf { it.bedTemp }
+            val primaryTool = primaryToolhead(config)
+            val supportTool = (config.supportToolhead ?: primaryTool).coerceIn(0, 3)
+            val usedToolheads = buildSet {
+                config.parts.forEach { add(it.toolhead.coerceIn(0, 3)) }
+                if (config.supportMode != SupportMode.NONE) add(supportTool)
+            }
+            val enablePrimeTower = config.primeTowerEnabled && usedToolheads.size > 1
+
+            val lineWidth = 0.4
+            val infillPct = config.infillPercent.coerceIn(0, 100)
+            // Gyroid multiplier = 1 → line_distance = line_width * 100 / density
+            val infillLineDistance = if (infillPct == 0) 0.0 else lineWidth * 100.0 / infillPct
+            val topLayers = kotlin.math.ceil(1.0 / q.layerHeight - 1e-6).toInt().coerceAtLeast(3)
+            val bottomLayers = kotlin.math.ceil(0.8 / q.layerHeight - 1e-6).toInt().coerceAtLeast(3)
+            val supportSpeed = (q.printSpeed * 0.6).toInt()
+            val supportInterfaceSpeed = (q.printSpeed * 0.4).toInt()
+            val primeTowerSpeed = (q.printSpeed * 0.5).toInt()
 
             args += listOf(
-                "-s", "layer_height=${config.quality.layerHeight}",
-                "-s", "wall_line_count=${config.quality.wallLineCount}",
-                "-s", "speed_print=${config.quality.printSpeed}",
-                "-s", "infill_sparse_density=${config.infillPercent}",
+                // Layers & lines
+                "-s", "layer_height=${q.layerHeight}",
+                "-s", "layer_height_0=0.2",
+                "-s", "initial_layer_line_width_factor=110.0",
+                "-s", "wall_line_count=${q.wallLineCount}",
+                "-s", "top_layers=$topLayers",
+                "-s", "bottom_layers=$bottomLayers",
+                "-s", "initial_bottom_layers=$bottomLayers",
+                // Infill (leaf: infill_line_distance is what the engine uses)
+                "-s", "infill_pattern=gyroid",
+                "-s", "infill_sparse_density=$infillPct",
+                "-s", "infill_line_distance=${"%.4f".format(java.util.Locale.US, infillLineDistance)}",
+                "-s", "infill_sparse_thickness=${q.layerHeight}",
+                // Speeds (leaves)
+                "-s", "speed_print=${q.printSpeed}",
+                "-s", "speed_wall=${q.innerWallSpeed}",
+                "-s", "speed_wall_0=${q.outerWallSpeed}",
+                "-s", "speed_wall_x=${q.innerWallSpeed}",
+                "-s", "speed_infill=${q.infillSpeed}",
+                "-s", "speed_topbottom=${q.topBottomSpeed}",
+                "-s", "speed_roofing=${q.topBottomSpeed}",
+                "-s", "speed_support=$supportSpeed",
+                "-s", "speed_support_infill=$supportSpeed",
+                "-s", "speed_support_interface=$supportInterfaceSpeed",
+                "-s", "speed_support_roof=$supportInterfaceSpeed",
+                "-s", "speed_support_bottom=$supportInterfaceSpeed",
+                "-s", "speed_prime_tower=$primeTowerSpeed",
+                "-s", "speed_layer_0=${q.firstLayerSpeed}",
+                "-s", "speed_print_layer_0=${q.firstLayerSpeed}",
+                "-s", "skirt_brim_speed=${q.firstLayerSpeed}",
+                "-s", "speed_travel=${q.travelSpeed}",
+                "-s", "speed_travel_layer_0=120",
+                // Acceleration control (M204, natively handled by Creator 5 Klipper)
+                "-s", "acceleration_enabled=true",
+                "-s", "acceleration_print=5000",
+                "-s", "acceleration_wall=4000",
+                "-s", "acceleration_wall_0=2500",
+                "-s", "acceleration_wall_x=5000",
+                "-s", "acceleration_infill=7000",
+                "-s", "acceleration_topbottom=4000",
+                "-s", "acceleration_roofing=3000",
+                "-s", "acceleration_travel=10000",
+                "-s", "acceleration_layer_0=1500",
+                "-s", "acceleration_print_layer_0=1500",
+                "-s", "acceleration_travel_layer_0=4000",
+                "-s", "acceleration_skirt_brim=1500",
+                // Bridge settings (matches OrcaSlicer bridge slowdown + 100% fan)
+                "-s", "bridge_settings_enabled=true",
+                "-s", "bridge_wall_speed=25",
+                "-s", "bridge_wall_material_flow=85",
+                "-s", "bridge_skin_speed=25",
+                "-s", "bridge_skin_material_flow=85",
+                "-s", "bridge_fan_speed=100",
+                "-s", "bridge_skin_speed_2=40",
+                "-s", "bridge_skin_material_flow_2=100",
+                "-s", "bridge_fan_speed_2=100",
+                "-s", "bridge_skin_speed_3=60",
+                "-s", "bridge_skin_material_flow_3=100",
+                "-s", "bridge_fan_speed_3=100",
+                // Retraction (leaves)
+                "-s", "retraction_enable=true",
+                "-s", "retraction_amount=0.8",
+                "-s", "retraction_speed=30",
+                "-s", "retraction_retract_speed=30",
+                "-s", "retraction_prime_speed=30",
+                "-s", "retraction_hop_enabled=true",
+                "-s", "retraction_hop=0.4",
+                "-s", "retraction_hop_after_extruder_switch_height=0.4",
+                "-s", "retraction_combing=noskin",
+                "-s", "switch_extruder_retraction_amount=1.2",
+                "-s", "switch_extruder_retraction_speeds=30",
+                "-s", "switch_extruder_retraction_speed=30",
+                "-s", "switch_extruder_prime_speed=30",
+                // Cooling, overhang slowdown, carve order, seam, bed
+                "-s", "cool_fan_speed_0=0",
+                "-s", "cool_fan_full_layer=3",
+                "-s", "cool_min_layer_time=8",
+                "-s", "cool_min_speed=20",
+                "-s", "wall_overhang_angle=50",
+                "-s", "wall_overhang_speed_factor=35",
+                "-s", "carve_multiple_volumes=true",
+                "-s", "alternate_carve_order=false",
+                "-s", "z_seam_type=sharpest_corner",
                 "-s", "material_bed_temperature=$bedTemp",
                 "-s", "material_bed_temperature_layer_0=$bedTemp",
+                // Adhesion printed by the SAME toolhead that starts the print (default was T0!)
                 "-s", "adhesion_type=${config.adhesion.curaValue}",
-                "-s", "prime_tower_enable=false",
+                "-s", "adhesion_extruder_nr=$primaryTool",
+                "-s", "skirt_line_count=2",
+                "-s", "brim_line_count=15",
+                // Prime tower (back-right corner X=[222..242], Y=[222..242] with brim)
+                "-s", "prime_tower_enable=$enablePrimeTower",
+                "-s", "prime_tower_size=20",
+                "-s", "prime_tower_position_x=242",
+                "-s", "prime_tower_position_y=222",
+                "-s", "prime_tower_min_volume=6",
+                "-s", "prime_tower_brim_enable=true",
                 "-s", "center_object=${config.centerOnBed}"
             )
 
-            // Supports (including optional dedicated Creator 5 support toolhead!)
+            // Supports — every support extruder leaf must be pinned, otherwise they default to T0
             if (config.supportMode != SupportMode.NONE) {
+                val isTree = config.supportStructure == SupportStructure.TREE
+                val supportBottomDist = if (config.supportMode == SupportMode.EVERYWHERE) "0.2" else "0"
+                val supportInfillRate = if (isTree) "0" else "15"
+                val supportLineDist = if (isTree) "0" else "2.6667"
                 args += listOf(
                     "-s", "support_enable=true",
-                    "-s", "support_type=${config.supportMode.curaValue}"
+                    "-s", "support_type=${config.supportMode.curaValue}",
+                    "-s", "support_structure=${config.supportStructure.curaValue}",
+                    "-s", "support_extruder_nr=$supportTool",
+                    "-s", "support_infill_extruder_nr=$supportTool",
+                    "-s", "support_extruder_nr_layer_0=$supportTool",
+                    "-s", "support_interface_extruder_nr=$supportTool",
+                    "-s", "support_roof_extruder_nr=$supportTool",
+                    "-s", "support_bottom_extruder_nr=$supportTool",
+                    "-s", "support_z_distance=0.2",
+                    "-s", "support_top_distance=0.2",
+                    "-s", "support_bottom_distance=$supportBottomDist",
+                    "-s", "support_xy_distance=0.6",
+                    "-s", "support_infill_rate=$supportInfillRate",
+                    "-s", "support_line_distance=$supportLineDist",
+                    "-s", "support_interface_enable=true",
+                    "-s", "support_roof_enable=true",
+                    "-s", "support_bottom_enable=false",
+                    "-s", "support_interface_density=60",
+                    "-s", "support_roof_density=60",
+                    "-s", "support_roof_pattern=lines",
+                    "-s", "support_roof_line_distance=0.6667",
+                    "-s", "support_interface_height=0.6",
+                    "-s", "support_roof_height=0.6"
                 )
-                config.supportToolhead?.let { supT ->
+                if (isTree) {
                     args += listOf(
-                        "-s", "support_extruder_nr=${supT.coerceIn(0, 3)}",
-                        "-s", "support_interface_extruder_nr=${supT.coerceIn(0, 3)}"
+                        "-s", "support_tree_angle=45",
+                        "-s", "support_tree_branch_distance=2",
+                        "-s", "support_tree_branch_diameter=2",
+                        "-s", "support_tree_branch_diameter_angle=5",
+                        "-s", "support_tree_collision_resolution=0.4"
                     )
                 }
             } else {
                 args += listOf("-s", "support_enable=false")
             }
 
-            // Per-extruder T0..T3 material parameters
+            // Per-extruder T0..T3 material parameters. Initial/final temps pinned to the print temp:
+            // their static defaults (200 / 195 °C) made every color start and end ~20 °C too cold.
+            // material_adhesion_tendency controls CuraEngine's PrimeTower extruder_order[0] so
+            // unused toolheads (e.g. T0 on a T2+T3 print) are never pulled into the prime tower.
             for (t in 0..3) {
                 val mat = config.toolheadMaterials[t] ?: MaterialPreset.PLA
+                val adhesionTendency = when {
+                    t == primaryTool -> 0
+                    t in usedToolheads -> 1
+                    else -> 10
+                }
                 args += listOf(
                     "-e$t",
                     "-s", "material_print_temperature=${mat.nozzleTemp}",
                     "-s", "material_print_temperature_layer_0=${mat.nozzleTemp}",
+                    "-s", "material_initial_print_temperature=${mat.nozzleTemp}",
+                    "-s", "material_final_print_temperature=${mat.nozzleTemp}",
                     "-s", "material_standby_temperature=${mat.standbyTemp}",
-                    "-s", "cool_fan_speed=${mat.fanSpeed}"
+                    "-s", "material_adhesion_tendency=$adhesionTendency",
+                    "-s", "cool_fan_speed=${mat.fanSpeed}",
+                    "-s", "cool_fan_speed_min=${mat.fanSpeed}",
+                    "-s", "cool_fan_speed_max=${mat.fanSpeed}"
                 )
             }
 
-            // Per-mesh STL inputs with assigned Creator 5 toolhead (T0..T3)
+            // Per-mesh STL inputs with explicit -e$t immediately before -l so CuraEngine
+            // binds each mesh's settings to its own extruder train (not the last -e3 from the loop).
+            // Painted inlays get infill_mesh_order=0 so they always carve out of the uncut base mesh (order=1).
             for (part in config.parts) {
+                val t = part.toolhead.coerceIn(0, 3)
+                val meshOrder = if (part.isPaintedInlay) 0 else 1
                 args += listOf(
+                    "-e$t",
                     "-l", part.stlFile.absolutePath,
-                    "-s", "extruder_nr=${part.toolhead.coerceIn(0, 3)}"
+                    "-s", "extruder_nr=$t",
+                    "-s", "infill_mesh_order=$meshOrder"
                 )
             }
 
@@ -106,7 +283,7 @@ class CuraEngineRunner(private val context: Context) {
         fun postProcessCreator5Gcode(gcodeFile: File, config: SliceConfig, stats: SliceResult) {
             val activeMaterials = config.parts.map { config.toolheadMaterials[it.toolhead] ?: MaterialPreset.PLA }
             val bedTemp = activeMaterials.maxOfOrNull { it.bedTemp } ?: 60
-            val initialTool = config.parts.firstOrNull()?.toolhead?.coerceIn(0, 3) ?: 0
+            val initialTool = primaryToolhead(config)
             val initialNozzleTemp = (config.toolheadMaterials[initialTool] ?: MaterialPreset.PLA).nozzleTemp
 
             val h = stats.estimatedTimeSeconds / 3600
@@ -118,6 +295,9 @@ class CuraEngineRunner(private val context: Context) {
                 append("; generated by Forge Mobile Slicer\n")
                 append("; total layer number: ${stats.layerCount}\n")
                 append("; filament_diameter: 1.75,1.75,1.75,1.75\n")
+                if (stats.filamentUsedMeters > 0.0) {
+                    append("; filament used [m] = ${"%.3f".format(java.util.Locale.US, stats.filamentUsedMeters)}\n")
+                }
                 append("; HEADER_BLOCK_END\n")
                 append("; EXECUTABLE_BLOCK_START\n")
             }
@@ -130,6 +310,18 @@ class CuraEngineRunner(private val context: Context) {
                 gcodeFile.bufferedReader(Charsets.UTF_8, 64 * 1024).useLines { lines ->
                     for (rawLine in lines) {
                         val trimmed = rawLine.trim()
+                        // Strip CuraEngine CLI's dummy header placeholders (;TIME:6666, ;Filament used: 0m, INT_MAX bounds)
+                        if (trimmed == ";TIME:6666" ||
+                            trimmed == ";Filament used: 0m" ||
+                            trimmed.startsWith(";MINX:2.14748") ||
+                            trimmed.startsWith(";MINY:2.14748") ||
+                            trimmed.startsWith(";MINZ:2.14748") ||
+                            trimmed.startsWith(";MAXX:-2.14748") ||
+                            trimmed.startsWith(";MAXY:-2.14748") ||
+                            trimmed.startsWith(";MAXZ:-2.14748")
+                        ) {
+                            continue
+                        }
                         // Strip CuraEngine's auto-injected pre-start block (which heats unused
                         // standby extruders like M109 T3 S160 and sets M82 before ;start_gcode)
                         if (trimmed.startsWith(";Generated with Cura_SteamEngine")) {
@@ -151,7 +343,9 @@ class CuraEngineRunner(private val context: Context) {
                         }
 
                         val line = if (rawLine.contains('{')) {
-                            val toolTemp = (config.toolheadMaterials[currentTool] ?: MaterialPreset.PLA).nozzleTemp
+                            val explicitTool = EXPLICIT_TOOL_RE.find(trimmed)?.groupValues?.get(1)?.toIntOrNull()
+                            val tempTool = explicitTool ?: currentTool
+                            val toolTemp = (config.toolheadMaterials[tempTool] ?: MaterialPreset.PLA).nozzleTemp
                             rawLine
                                 .replace("{material_bed_temperature_layer_0}", bedTemp.toString())
                                 .replace("{material_bed_temperature}", bedTemp.toString())
@@ -210,6 +404,8 @@ class CuraEngineRunner(private val context: Context) {
                 .redirectErrorStream(true)
                 .start()
 
+            var logTimeSec = 0
+            var logFilamentMeters = 0.0
             try {
                 process.inputStream.bufferedReader().useLines { lines ->
                     for (line in lines) {
@@ -218,6 +414,12 @@ class CuraEngineRunner(private val context: Context) {
                         if (match != null) {
                             val pct = (match.groupValues[1].toFloatOrNull() ?: 0f) / 100f
                             onProgress(SliceProgress("Slicing...", pct.coerceIn(0.05f, 0.95f)))
+                        }
+                        LOG_TIME_RE.find(line)?.groupValues?.get(1)?.toIntOrNull()?.let { sec ->
+                            if (sec > 0) logTimeSec = sec
+                        }
+                        parseLogFilamentMeters(line)?.let { meters ->
+                            logFilamentMeters = meters
                         }
                     }
                 }
@@ -232,31 +434,38 @@ class CuraEngineRunner(private val context: Context) {
             }
 
             onProgress(SliceProgress("Formatting Creator 5 G-code...", 0.98f))
-            val stats = parseGcodeStats(outputGcode)
+            val stats = parseGcodeStats(outputGcode, logTimeSec, logFilamentMeters)
             postProcessCreator5Gcode(outputGcode, config, stats)
             onProgress(SliceProgress("Done", 1.0f))
             stats
         }
     }
 
-    private fun parseGcodeStats(gcodeFile: File): SliceResult {
-        var timeSec = 0
-        var filamentMeters = 0.0
+    private fun parseGcodeStats(
+        gcodeFile: File,
+        logTimeSec: Int = 0,
+        logFilamentMeters: Double = 0.0
+    ): SliceResult {
+        var headerTimeSec = 0
+        var headerFilamentMeters = 0.0
         var layers = 0
 
         gcodeFile.bufferedReader().use { reader ->
-            repeat(80) {
+            repeat(120) {
                 val line = reader.readLine() ?: return@repeat
-                TIME_RE.find(line)?.let { timeSec = it.groupValues[1].toIntOrNull() ?: 0 }
-                FILAMENT_RE.find(line)?.let { filamentMeters = it.groupValues[1].toDoubleOrNull() ?: 0.0 }
+                TIME_RE.find(line)?.let {
+                    val v = it.groupValues[1].toIntOrNull() ?: 0
+                    if (v != 6666) headerTimeSec = v
+                }
+                FILAMENT_RE.find(line)?.let { headerFilamentMeters = it.groupValues[1].toDoubleOrNull() ?: 0.0 }
                 LAYER_COUNT_RE.find(line)?.let { layers = it.groupValues[1].toIntOrNull() ?: 0 }
             }
         }
 
         return SliceResult(
             gcodeFile = gcodeFile,
-            estimatedTimeSeconds = timeSec,
-            filamentUsedMeters = filamentMeters,
+            estimatedTimeSeconds = if (logTimeSec > 0) logTimeSec else headerTimeSec,
+            filamentUsedMeters = if (logFilamentMeters > 0.0) logFilamentMeters else headerFilamentMeters,
             layerCount = layers
         )
     }

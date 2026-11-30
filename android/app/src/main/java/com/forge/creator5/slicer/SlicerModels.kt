@@ -36,7 +36,8 @@ data class MeshPart(
     val triangleCount: Int,
     val bounds: BoundingBox,
     val toolhead: Int = 0, // 0..3 maps to Creator 5 T0..T3 (Slot 1..4)
-    val sourceColorHex: String? = null // Original .3mf filament/material hex color if present
+    val sourceColorHex: String? = null, // Original .3mf filament/material hex color if present
+    val isPaintedInlay: Boolean = false // Closed inward-thickened inlay carved from painted surface triangles
 )
 
 enum class MaterialPreset(
@@ -46,10 +47,10 @@ enum class MaterialPreset(
     val standbyTemp: Int,
     val fanSpeed: Int
 ) {
-    PLA("PLA", nozzleTemp = 210, bedTemp = 60, standbyTemp = 160, fanSpeed = 100),
-    PETG("PETG", nozzleTemp = 240, bedTemp = 75, standbyTemp = 175, fanSpeed = 50),
+    PLA("PLA", nozzleTemp = 220, bedTemp = 60, standbyTemp = 175, fanSpeed = 100),
+    PETG("PETG", nozzleTemp = 240, bedTemp = 75, standbyTemp = 180, fanSpeed = 50),
     TPU("TPU", nozzleTemp = 225, bedTemp = 50, standbyTemp = 170, fanSpeed = 60),
-    ABS("ABS", nozzleTemp = 255, bedTemp = 100, standbyTemp = 180, fanSpeed = 20);
+    ABS("ABS", nozzleTemp = 255, bedTemp = 100, standbyTemp = 185, fanSpeed = 20);
 
     companion object {
         fun fromName(name: String?): MaterialPreset {
@@ -63,17 +64,61 @@ enum class QualityPreset(
     val displayName: String,
     val layerHeight: Double,
     val wallLineCount: Int,
-    val printSpeed: Int
+    val printSpeed: Int,
+    val outerWallSpeed: Int,
+    val innerWallSpeed: Int,
+    val infillSpeed: Int,
+    val topBottomSpeed: Int,
+    val firstLayerSpeed: Int,
+    val travelSpeed: Int
 ) {
-    DRAFT("Draft (0.28mm)", layerHeight = 0.28, wallLineCount = 2, printSpeed = 220),
-    STANDARD("Standard (0.20mm)", layerHeight = 0.20, wallLineCount = 3, printSpeed = 180),
-    FINE("Fine (0.12mm)", layerHeight = 0.12, wallLineCount = 3, printSpeed = 140)
+    DRAFT(
+        "Draft (0.28mm)",
+        layerHeight = 0.28,
+        wallLineCount = 2,
+        printSpeed = 180,
+        outerWallSpeed = 100,
+        innerWallSpeed = 150,
+        infillSpeed = 180,
+        topBottomSpeed = 100,
+        firstLayerSpeed = 40,
+        travelSpeed = 280
+    ),
+    STANDARD(
+        "Standard (0.20mm)",
+        layerHeight = 0.20,
+        wallLineCount = 3,
+        printSpeed = 150,
+        outerWallSpeed = 80,
+        innerWallSpeed = 120,
+        infillSpeed = 150,
+        topBottomSpeed = 80,
+        firstLayerSpeed = 35,
+        travelSpeed = 250
+    ),
+    FINE(
+        "Fine (0.12mm)",
+        layerHeight = 0.12,
+        wallLineCount = 3,
+        printSpeed = 110,
+        outerWallSpeed = 60,
+        innerWallSpeed = 90,
+        infillSpeed = 110,
+        topBottomSpeed = 60,
+        firstLayerSpeed = 30,
+        travelSpeed = 220
+    )
 }
 
 enum class SupportMode(val displayName: String, val curaValue: String) {
     NONE("Off", "none"),
     BUILDPLATE("On Buildplate", "buildplate"),
     EVERYWHERE("Everywhere", "everywhere")
+}
+
+enum class SupportStructure(val displayName: String, val curaValue: String) {
+    NORMAL("Normal", "normal"),
+    TREE("Tree", "tree")
 }
 
 enum class AdhesionMode(val displayName: String, val curaValue: String) {
@@ -93,8 +138,10 @@ data class SliceConfig(
     val quality: QualityPreset = QualityPreset.STANDARD,
     val infillPercent: Int = 15,
     val supportMode: SupportMode = SupportMode.NONE,
+    val supportStructure: SupportStructure = SupportStructure.NORMAL,
     val supportToolhead: Int? = null, // null = same as main model; 0..3 = dedicated support toolhead
     val adhesion: AdhesionMode = AdhesionMode.SKIRT,
+    val primeTowerEnabled: Boolean = true,
     val centerOnBed: Boolean = true
 )
 

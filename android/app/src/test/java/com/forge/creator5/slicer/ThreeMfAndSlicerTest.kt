@@ -102,9 +102,112 @@ class ThreeMfAndSlicerTest {
         assertTrue(cmd.contains("-e3"))
         assertTrue(cmd.contains("extruder_nr=0"))
         assertTrue(cmd.contains("extruder_nr=3"))
+        assertTrue(cmd.contains("infill_line_distance=2.0000"))
+        assertTrue(cmd.contains("adhesion_extruder_nr=0"))
         assertTrue(cmd.contains("support_extruder_nr=1"))
-        assertTrue(cmd.contains("prime_tower_enable=false"))
+        assertTrue(cmd.contains("support_infill_extruder_nr=1"))
+        assertTrue(cmd.contains("support_roof_enable=true"))
+        assertTrue(cmd.contains("support_top_distance=0.2"))
+        assertTrue(cmd.contains("material_initial_print_temperature=220"))
+        assertTrue(cmd.contains("material_final_print_temperature=220"))
+        assertTrue(cmd.contains("cool_fan_speed_min=100"))
+        assertTrue(cmd.contains("retraction_retract_speed=30"))
+        assertTrue(cmd.contains("switch_extruder_retraction_speed=30"))
+        assertTrue(cmd.contains("prime_tower_enable=true"))
+        assertTrue(cmd.contains("prime_tower_position_x=242"))
+        assertTrue(cmd.contains("prime_tower_brim_enable=true"))
+        assertTrue(cmd.contains("material_adhesion_tendency=0"))
+        assertTrue(cmd.contains("infill_pattern=gyroid"))
+        assertTrue(cmd.contains("switch_extruder_retraction_amount=1.2"))
+        assertTrue(cmd.contains("retraction_hop_enabled=true"))
+        assertTrue(cmd.contains("retraction_combing=noskin"))
+        assertTrue(cmd.contains("layer_height_0=0.2"))
+        assertTrue(cmd.contains("bridge_settings_enabled=true"))
+        assertTrue(cmd.contains("bridge_skin_speed=25"))
+        assertTrue(cmd.contains("bridge_fan_speed_2=100"))
+        assertTrue(cmd.contains("acceleration_enabled=true"))
+        assertTrue(cmd.contains("acceleration_wall_0=2500"))
+        assertTrue(cmd.contains("acceleration_travel=10000"))
+        assertTrue(cmd.contains("acceleration_layer_0=1500"))
+        assertTrue(cmd.contains("wall_overhang_angle=50"))
+        assertTrue(cmd.contains("wall_overhang_speed_factor=35"))
+        assertTrue(cmd.contains("cool_min_layer_time=8"))
+        assertTrue(cmd.contains("cool_min_speed=20"))
+        assertTrue(cmd.contains("alternate_carve_order=false"))
+        assertTrue(cmd.contains("infill_mesh_order=1"))
         assertEquals("/tmp/out.gcode", cmd.last())
+
+        // Tree supports + painted inlay mesh carve precedence (infill_mesh_order=0)
+        val treeInlayCmd = CuraEngineRunner.buildCommand(
+            engineBinary = File("/data/libcuraengine.so"),
+            definitionsDir = File("/data/defs"),
+            config = config.copy(
+                parts = listOf(partA, partB.copy(isPaintedInlay = true)),
+                supportStructure = SupportStructure.TREE
+            ),
+            outputGcode = File("/tmp/out.gcode")
+        )
+        assertTrue(treeInlayCmd.contains("support_structure=tree"))
+        assertTrue(treeInlayCmd.contains("infill_mesh_order=0"))
+        assertTrue(treeInlayCmd.contains("support_infill_rate=0"))
+
+        // Verify -e<t> immediately precedes -l <stl> for each mesh part
+        val idxBodyL = cmd.indexOf("/tmp/body.stl")
+        assertTrue(idxBodyL >= 2)
+        assertEquals("-e0", cmd[idxBodyL - 2])
+        assertEquals("-l", cmd[idxBodyL - 1])
+        val idxTrimL = cmd.indexOf("/tmp/trim.stl")
+        assertTrue(idxTrimL >= 2)
+        assertEquals("-e3", cmd[idxTrimL - 2])
+        assertEquals("-l", cmd[idxTrimL - 1])
+
+        // T2+T3 print with no explicit supportToolhead: no T0 leakage anywhere
+        val partT2 = partA.copy(toolhead = 2)
+        val t23Config = SliceConfig(
+            parts = listOf(partT2, partB),
+            quality = QualityPreset.STANDARD,
+            infillPercent = 50,
+            supportMode = SupportMode.BUILDPLATE,
+            supportToolhead = null
+        )
+        assertEquals(2, CuraEngineRunner.primaryToolhead(t23Config))
+        val t23Cmd = CuraEngineRunner.buildCommand(
+            engineBinary = File("/data/libcuraengine.so"),
+            definitionsDir = File("/data/defs"),
+            config = t23Config,
+            outputGcode = File("/tmp/out.gcode")
+        )
+        assertTrue(t23Cmd.contains("adhesion_extruder_nr=2"))
+        assertTrue(t23Cmd.contains("support_extruder_nr=2"))
+        assertTrue(t23Cmd.contains("support_infill_extruder_nr=2"))
+        assertTrue(t23Cmd.contains("support_extruder_nr_layer_0=2"))
+        assertTrue(t23Cmd.contains("support_interface_extruder_nr=2"))
+        assertTrue(t23Cmd.contains("support_roof_extruder_nr=2"))
+        assertTrue(t23Cmd.contains("support_bottom_extruder_nr=2"))
+        val e0Idx = t23Cmd.indexOf("-e0")
+        val e1Idx = t23Cmd.indexOf("-e1")
+        val e2Idx = t23Cmd.indexOf("-e2")
+        val e3Idx = t23Cmd.indexOf("-e3")
+        assertTrue(t23Cmd.subList(e0Idx, e1Idx).contains("material_adhesion_tendency=10"))
+        assertTrue(t23Cmd.subList(e2Idx, e3Idx).contains("material_adhesion_tendency=0"))
+
+        // Prime tower toggle OFF disables it even for multi-toolhead prints
+        val noTowerCmd = CuraEngineRunner.buildCommand(
+            engineBinary = File("/data/libcuraengine.so"),
+            definitionsDir = File("/data/defs"),
+            config = config.copy(primeTowerEnabled = false),
+            outputGcode = File("/tmp/out.gcode")
+        )
+        assertTrue(noTowerCmd.contains("prime_tower_enable=false"))
+
+        // Single-toolhead print auto-skips prime tower even when toggle is ON
+        val singleToolCmd = CuraEngineRunner.buildCommand(
+            engineBinary = File("/data/libcuraengine.so"),
+            definitionsDir = File("/data/defs"),
+            config = SliceConfig(parts = listOf(partA), primeTowerEnabled = true),
+            outputGcode = File("/tmp/out.gcode")
+        )
+        assertTrue(singleToolCmd.contains("prime_tower_enable=false"))
     }
 
     @Test
@@ -333,11 +436,16 @@ class ThreeMfAndSlicerTest {
             val gcode = File(dir, "test.gcode")
             gcode.writeText(
                 """
+                ;TIME:6666
+                ;Filament used: 0m
+                ;MINX:2.14748e+06
+                ;MAXX:-2.14748e+06
                 ;start_gcode
                 M140 S{material_bed_temperature_layer_0}
                 M104 S{material_print_temperature_layer_0}
                 T{initial_extruder_nr}
                 M109 S{material_print_temperature_layer_0} T{initial_extruder_nr}
+                M109 S{material_print_temperature} T1
                 T1
                 M109 S{material_print_temperature} T1
                 """.trimIndent()
@@ -352,13 +460,157 @@ class ThreeMfAndSlicerTest {
             CuraEngineRunner.postProcessCreator5Gcode(gcode, config, stats)
             val text = gcode.readText()
             assertTrue("No unresolved placeholders allowed", !text.contains("{") && !text.contains("}"))
+            assertTrue("Dummy ;TIME:6666 should be stripped", !text.contains(";TIME:6666"))
+            assertTrue("Dummy ;Filament used: 0m should be stripped", !text.contains(";Filament used: 0m"))
+            assertTrue("Dummy ;MINX should be stripped", !text.contains("2.14748e+06"))
             assertTrue(text.contains("M140 S75"))
-            assertTrue(text.contains("M104 S210"))
+            assertTrue(text.contains("M104 S220"))
             assertTrue(text.contains("T0"))
-            assertTrue(text.contains("M109 S210 T0"))
+            assertTrue(text.contains("M109 S220 T0"))
             assertTrue(text.contains("M109 S240 T1"))
+
+            val summedMeters = CuraEngineRunner.parseLogFilamentMeters(
+                ";Filament used: 0.409386m, 0m, 1.02353m, 0.730367m"
+            ) ?: 0.0
+            assertEquals(2.163283, summedMeters, 0.0001)
         } finally {
             dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun import3mf_inheritsParentObjectExtruderAndNameForChildParts() {
+        val modelXml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">
+              <resources>
+                <object id="1" type="model">
+                  <mesh>
+                    <vertices>
+                      <vertex x="0" y="0" z="0" />
+                      <vertex x="10" y="0" z="0" />
+                      <vertex x="0" y="10" z="0" />
+                    </vertices>
+                    <triangles><triangle v1="0" v2="1" v3="2" /></triangles>
+                  </mesh>
+                </object>
+                <object id="3" type="model">
+                  <mesh>
+                    <vertices>
+                      <vertex x="20" y="0" z="0" />
+                      <vertex x="30" y="0" z="0" />
+                      <vertex x="20" y="10" z="0" />
+                    </vertices>
+                    <triangles><triangle v1="0" v2="1" v3="2" /></triangles>
+                  </mesh>
+                </object>
+              </resources>
+            </model>
+        """.trimIndent()
+
+        val modelSettingsXml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <config>
+              <object id="2">
+                <metadata key="name" value="Body.stl"/>
+                <metadata key="extruder" value="1"/>
+                <part id="1" subtype="normal_part">
+                  <metadata key="name" value="Body.stl"/>
+                </part>
+              </object>
+              <object id="4">
+                <metadata key="name" value="Prop.stl"/>
+                <metadata key="extruder" value="1"/>
+                <part id="3" subtype="normal_part">
+                  <metadata key="name" value="Prop.stl"/>
+                </part>
+              </object>
+            </config>
+        """.trimIndent()
+
+        val zipBytes = ByteArrayOutputStream().use { baos ->
+            ZipOutputStream(baos).use { zos ->
+                zos.putNextEntry(ZipEntry("3D/3dmodel.model"))
+                zos.write(modelXml.toByteArray(Charsets.UTF_8))
+                zos.closeEntry()
+                zos.putNextEntry(ZipEntry("Metadata/model_settings.config"))
+                zos.write(modelSettingsXml.toByteArray(Charsets.UTF_8))
+                zos.closeEntry()
+            }
+            baos.toByteArray()
+        }
+
+        val outDir = Files.createTempDirectory("forge_3mf_inherit_test").toFile()
+        try {
+            val parts = ThreeMfImporter.import3mf(zipBytes.inputStream(), outDir)
+            assertEquals(2, parts.size)
+            assertEquals("Body.stl", parts[0].name)
+            assertEquals(0, parts[0].toolhead)
+            assertEquals("Prop.stl", parts[1].name)
+            assertEquals(0, parts[1].toolhead)
+        } finally {
+            outDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun import3mf_decodesSubdividedPaintColorIntoWatertightBaseAndThickenedInlayOnly() {
+        // Tetrahedron (closed watertight mesh) with 1 unpainted tri, 1 "1C" (T3) tri,
+        // 1 "1C00A" (subdivided transition, dominant T3), and 1 "1C0003" (subdivided transition, dominant T0)
+        val modelXml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">
+              <resources>
+                <object id="1" name="PaintedMesh" type="model">
+                  <mesh>
+                    <vertices>
+                      <vertex x="0" y="0" z="0" />
+                      <vertex x="10" y="0" z="0" />
+                      <vertex x="5" y="10" z="0" />
+                      <vertex x="5" y="4" z="8" />
+                    </vertices>
+                    <triangles>
+                      <triangle v1="0" v2="2" v3="1" />
+                      <triangle v1="0" v2="1" v3="3" paint_color="1C" />
+                      <triangle v1="1" v2="2" v3="3" paint_color="1C01C1C3" />
+                      <triangle v1="2" v2="0" v3="3" paint_color="1C00A" />
+                    </triangles>
+                  </mesh>
+                </object>
+              </resources>
+            </model>
+        """.trimIndent()
+
+        val zipBytes = ByteArrayOutputStream().use { baos ->
+            ZipOutputStream(baos).use { zos ->
+                zos.putNextEntry(ZipEntry("3D/3dmodel.model"))
+                zos.write(modelXml.toByteArray(Charsets.UTF_8))
+                zos.closeEntry()
+            }
+            baos.toByteArray()
+        }
+
+        val outDir = Files.createTempDirectory("forge_paint_inlay_test").toFile()
+        try {
+            val parts = ThreeMfImporter.import3mf(zipBytes.inputStream(), outDir)
+            // Must produce ONLY T0 (full 4-tri watertight base) + T3 (closed thickened inlay), zero phantom T1!
+            assertEquals(2, parts.size)
+
+            val base = parts[0]
+            assertEquals("PaintedMesh", base.name)
+            assertEquals(0, base.toolhead)
+            assertEquals(false, base.isPaintedInlay)
+            assertEquals(4, base.triangleCount)
+
+            val inlay = parts[1]
+            assertEquals("PaintedMesh (Color 4)", inlay.name)
+            assertEquals(3, inlay.toolhead)
+            assertEquals(true, inlay.isPaintedInlay)
+            // 2 painted tris -> 2 front + 2 back + 4 boundary edges * 2 wall tris = 12 tris (closed solid!)
+            assertEquals(12, inlay.triangleCount)
+            assertTrue(StlUtils.inspect(inlay.stlFile).isBinary)
+        } finally {
+            outDir.deleteRecursively()
         }
     }
 }

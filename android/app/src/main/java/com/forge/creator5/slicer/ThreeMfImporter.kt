@@ -7,58 +7,70 @@ import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
-import java.io.FilterInputStream
 import java.io.InputStream
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
-import java.util.zip.ZipInputStream
+import java.util.zip.ZipFile
 import javax.xml.parsers.SAXParserFactory
+import kotlin.math.sqrt
 
 /**
  * Low-memory streaming .3mf importer using SAX with full support for:
- *  1. 3MF <components> & <build><item> 3x4 affine transforms (prevents MakerWorld/Bambu
- *     multi-part assemblies & flexi models from stacking at the origin!)
- *  2. Bambu Studio / OrcaSlicer / Flash Studio metadata:
+ *  1. ZipFile-based reading (handles OrcaSlicer/Bambu .3mf files with STORED+EXT descriptors)
+ *  2. 3MF <components> & <build><item> 3x4 affine transforms
+ *  3. Bambu Studio / OrcaSlicer / Flash Studio metadata:
  *     - Metadata/project_settings.config (filament_colour hex palette)
- *     - Metadata/model_settings.config (per-object / per-part extruder 1..4 mapping)
- *  3. Standard 3MF <basematerials> / <colorgroup> (pid + pindex hex colors)
- *  4. Bambu / Orca per-triangle paint_color splitting for painted single-mesh .3mf files
+ *     - Metadata/model_settings.config (object->part extruder 1..4 & name inheritance)
+ *  4. Standard 3MF <basematerials> / <colorgroup> (pid + pindex hex colors)
+ *  5. Exact Prusa/Orca/Bambu TriangleSelector paint_color decoding with watertight
+ *     inward-thickened painted inlays so CuraEngine carves surface details cleanly.
  */
 object ThreeMfImporter {
 
     fun import3mf(inputStream: InputStream, outputDir: File): List<MeshPart> {
         outputDir.mkdirs()
+        val tmpZip = File(outputDir, "_src_${System.nanoTime()}.3mf")
+        return try {
+            FileOutputStream(tmpZip).use { out ->
+                inputStream.copyTo(out, 64 * 1024)
+            }
+            import3mf(tmpZip, outputDir)
+        } finally {
+            tmpZip.delete()
+        }
+    }
+
+    fun import3mf(file: File, outputDir: File): List<MeshPart> {
+        outputDir.mkdirs()
         val rawParts = mutableListOf<RawExtractedPart>()
         val componentsByParent = mutableMapOf<String, MutableList<ComponentRef>>()
         val buildItems = mutableListOf<BuildItemRef>()
         var filamentPalette: List<String> = emptyList()
-        var objectExtruders: Map<String, Int> = emptyMap()
+        var modelSettings = ModelSettingsMeta(emptyMap(), emptyMap())
 
         val saxFactory = SAXParserFactory.newInstance().apply {
             isNamespaceAware = false
         }
 
-        ZipInputStream(inputStream).use { zip ->
+        ZipFile(file).use { zip ->
             var partCounter = 0
-            while (true) {
-                val entry = zip.nextEntry ?: break
+            val entries = zip.entries()
+            while (entries.hasMoreElements()) {
+                val entry = entries.nextElement()
                 val rawEntryPath = normalizePath(entry.name)
                 val lowerPath = rawEntryPath.lowercase()
                 if (!entry.isDirectory) {
                     when {
                         lowerPath.endsWith("project_settings.config") -> {
-                            val text = zip.readBytes().toString(Charsets.UTF_8)
+                            val text = zip.getInputStream(entry).use { it.readBytes().toString(Charsets.UTF_8) }
                             filamentPalette = parseFilamentColours(text)
                         }
                         lowerPath.endsWith("model_settings.config") -> {
-                            val bytes = zip.readBytes()
-                            objectExtruders = parseModelSettingsExtruders(bytes, saxFactory)
+                            val bytes = zip.getInputStream(entry).use { it.readBytes() }
+                            modelSettings = parseModelSettings(bytes, saxFactory)
                         }
                         lowerPath.endsWith(".model") -> {
-                            val nonClosingStream = object : FilterInputStream(zip) {
-                                override fun close() { /* keep ZipInputStream open */ }
-                            }
                             val handler = StreamingModelHandler(
                                 modelPath = rawEntryPath,
                                 outputDir = outputDir,
@@ -74,11 +86,12 @@ object ThreeMfImporter {
                                     buildItems.add(item)
                                 }
                             )
-                            saxFactory.newSAXParser().parse(nonClosingStream, handler)
+                            zip.getInputStream(entry).buffered(64 * 1024).use { stream ->
+                                saxFactory.newSAXParser().parse(stream, handler)
+                            }
                         }
                     }
                 }
-                zip.closeEntry()
             }
         }
 
@@ -111,24 +124,43 @@ object ThreeMfImporter {
             else rawParts.map { it to IDENTITY_AFFINE }
 
         val placedDir = File(outputDir, "placed").apply { mkdirs() }
+        val baseToolByKey = mutableMapOf<String, Int>()
+        val result = ArrayList<MeshPart>(finalPairs.size)
 
-        return finalPairs.mapIndexed { idx, (raw, worldTransform) ->
+        finalPairs.forEachIndexed { idx, (raw, worldTransform) ->
+            val metaName = modelSettings.names[raw.id]?.takeIf { it.isNotBlank() }
+            val displayName = if (raw.name.startsWith("Part_") && metaName != null) {
+                val colorSuffix = Regex(""" \(Color \d+\)$""").find(raw.name)?.value.orEmpty()
+                metaName + colorSuffix
+            } else {
+                raw.name
+            }
+
+            val metaExtruder1Based = raw.paintExtruder1Based
+                ?: modelSettings.extruders[raw.id]
+                ?: modelSettings.extruders[displayName]
+                ?: modelSettings.extruders[raw.name]
+
+            val toolhead = when {
+                metaExtruder1Based != null && metaExtruder1Based >= 1 -> (metaExtruder1Based - 1) % 4
+                raw.materialIndex != null -> raw.materialIndex % 4
+                else -> idx % 4
+            }
+
+            val instanceKey = "${raw.modelPath}#${raw.id}"
+            if (!raw.isPaintedInlay) {
+                baseToolByKey[instanceKey] = toolhead
+            } else if (baseToolByKey[instanceKey] == toolhead) {
+                // Skip redundant painted inlay that matches its parent base mesh toolhead
+                return@forEachIndexed
+            }
+
             val (finalFile, finalBounds) = if (worldTransform.isIdentity()) {
                 raw.stlFile to raw.bounds
             } else {
                 val out = File(placedDir, "placed_${idx}_${raw.stlFile.name}")
                 val newBounds = applyAffineToBinaryStl(raw.stlFile, out, worldTransform)
                 out to newBounds
-            }
-
-            val metaExtruder1Based = raw.paintExtruder1Based
-                ?: objectExtruders[raw.id]
-                ?: objectExtruders[raw.name]
-
-            val toolhead = when {
-                metaExtruder1Based != null && metaExtruder1Based >= 1 -> (metaExtruder1Based - 1) % 4
-                raw.materialIndex != null -> raw.materialIndex % 4
-                else -> idx % 4
             }
 
             val paletteHex = when {
@@ -139,16 +171,20 @@ object ThreeMfImporter {
                 else -> null
             }
 
-            MeshPart(
-                id = "${raw.id}_$idx",
-                name = raw.name,
-                stlFile = finalFile,
-                triangleCount = raw.triangleCount,
-                bounds = finalBounds,
-                toolhead = toolhead,
-                sourceColorHex = normalizeHex(raw.materialHex ?: paletteHex)
+            result.add(
+                MeshPart(
+                    id = "${raw.id}_$idx",
+                    name = displayName,
+                    stlFile = finalFile,
+                    triangleCount = raw.triangleCount,
+                    bounds = finalBounds,
+                    toolhead = toolhead,
+                    sourceColorHex = normalizeHex(raw.materialHex ?: paletteHex),
+                    isPaintedInlay = raw.isPaintedInlay
+                )
             )
         }
+        return result
     }
 
     /**
@@ -288,37 +324,62 @@ object ThreeMfImporter {
             .toList()
     }
 
-    private fun parseModelSettingsExtruders(xmlBytes: ByteArray, saxFactory: SAXParserFactory): Map<String, Int> {
-        val result = mutableMapOf<String, Int>()
+    private data class ModelSettingsMeta(
+        val extruders: Map<String, Int>,
+        val names: Map<String, String>
+    )
+
+    private fun parseModelSettings(xmlBytes: ByteArray, saxFactory: SAXParserFactory): ModelSettingsMeta {
+        val extruders = mutableMapOf<String, Int>()
+        val names = mutableMapOf<String, String>()
         runCatching {
             val handler = object : DefaultHandler() {
                 var currentObjectId: String? = null
+                var currentObjectExtruder: Int? = null
+                var currentObjectName: String? = null
                 var currentPartId: String? = null
-                var currentName: String? = null
+                var currentPartExtruder: Int? = null
+                var currentPartName: String? = null
 
                 override fun startElement(uri: String?, localName: String?, qName: String?, attributes: Attributes?) {
                     val tag = (qName ?: localName ?: "").substringAfter(':').lowercase()
                     when (tag) {
                         "object" -> {
                             currentObjectId = attributes?.getValue("id")
+                            currentObjectExtruder = null
+                            currentObjectName = null
                             currentPartId = null
-                            currentName = null
+                            currentPartExtruder = null
+                            currentPartName = null
                         }
                         "part" -> {
                             currentPartId = attributes?.getValue("id")
-                            currentName = null
+                            currentPartExtruder = null
+                            currentPartName = null
                         }
                         "metadata" -> {
                             val key = attributes?.getValue("key")?.lowercase()
                             val value = attributes?.getValue("value")
                             if (key == "name" && !value.isNullOrBlank()) {
-                                currentName = value
+                                if (currentPartId != null) {
+                                    currentPartName = value
+                                    names[currentPartId!!] = value
+                                } else {
+                                    currentObjectName = value
+                                    currentObjectId?.let { names[it] = value }
+                                }
                             } else if (key == "extruder" && !value.isNullOrBlank()) {
                                 val ext = value.toIntOrNull()
                                 if (ext != null && ext >= 1) {
-                                    val targetId = currentPartId ?: currentObjectId
-                                    if (!targetId.isNullOrBlank()) result[targetId] = ext
-                                    if (!currentName.isNullOrBlank()) result[currentName!!] = ext
+                                    if (currentPartId != null) {
+                                        currentPartExtruder = ext
+                                        extruders[currentPartId!!] = ext
+                                        currentPartName?.let { extruders[it] = ext }
+                                    } else {
+                                        currentObjectExtruder = ext
+                                        currentObjectId?.let { extruders[it] = ext }
+                                        currentObjectName?.let { extruders[it] = ext }
+                                    }
                                 }
                             }
                         }
@@ -327,13 +388,29 @@ object ThreeMfImporter {
 
                 override fun endElement(uri: String?, localName: String?, qName: String?) {
                     val tag = (qName ?: localName ?: "").substringAfter(':').lowercase()
-                    if (tag == "part") currentPartId = null
-                    if (tag == "object") currentObjectId = null
+                    if (tag == "part") {
+                        currentPartId?.let { partId ->
+                            if (currentPartExtruder == null && currentObjectExtruder != null) {
+                                extruders[partId] = currentObjectExtruder!!
+                                (currentPartName ?: currentObjectName)?.let { extruders[it] = currentObjectExtruder!! }
+                            }
+                            if (currentPartName == null && currentObjectName != null) {
+                                names[partId] = currentObjectName!!
+                            }
+                        }
+                        currentPartId = null
+                        currentPartExtruder = null
+                        currentPartName = null
+                    } else if (tag == "object") {
+                        currentObjectId = null
+                        currentObjectExtruder = null
+                        currentObjectName = null
+                    }
                 }
             }
             saxFactory.newSAXParser().parse(xmlBytes.inputStream(), handler)
         }
-        return result
+        return ModelSettingsMeta(extruders, names)
     }
 
     private fun normalizeHex(raw: String?): String? {
@@ -367,8 +444,23 @@ object ThreeMfImporter {
         val bounds: BoundingBox,
         val materialIndex: Int?,
         val materialHex: String?,
-        val paintExtruder1Based: Int?
+        val paintExtruder1Based: Int?,
+        val isPaintedInlay: Boolean = false
     )
+
+    private class IntTriList(initialCapacity: Int = 256) {
+        var data = IntArray(initialCapacity * 3)
+        var size = 0 // number of ints (triCount * 3)
+
+        fun addTriangle(v1: Int, v2: Int, v3: Int) {
+            if (size + 3 > data.size) {
+                data = data.copyOf(data.size * 2)
+            }
+            data[size++] = v1
+            data[size++] = v2
+            data[size++] = v3
+        }
+    }
 
     private class StreamingStlWriter(
         val file: File,
@@ -468,7 +560,9 @@ object ThreeMfImporter {
         private var vertices = FloatArray(3072)
         private var vertexFloats = 0
 
-        private val writersByBucket = linkedMapOf<Int, StreamingStlWriter>()
+        private var baseWriter: StreamingStlWriter? = null
+        private var totalTriCount = 0
+        private val paintedTrisByBucket = linkedMapOf<Int, IntTriList>()
         private var dominantTriPid: String? = null
         private var dominantTriPindex: Int? = null
 
@@ -516,7 +610,9 @@ object ThreeMfImporter {
                 "mesh" -> {
                     inMesh = true
                     vertexFloats = 0
-                    writersByBucket.clear()
+                    baseWriter = null
+                    totalTriCount = 0
+                    paintedTrisByBucket.clear()
                     dominantTriPid = null
                     dominantTriPindex = null
                 }
@@ -546,11 +642,10 @@ object ThreeMfImporter {
                     val paintAttr = attributes.getValue("paint_color")
                     val bucket = decodePaintColorExtruder(paintAttr)
 
-                    val writer = writersByBucket.getOrPut(bucket) {
+                    val writer = baseWriter ?: run {
                         val safeName = currentObjName.replace(Regex("[^A-Za-z0-9._-]"), "_")
-                        val suffix = if (bucket > 0) "_c$bucket" else ""
-                        val file = File(outputDir, "${safeName}_${partIndex}${suffix}.stl")
-                        StreamingStlWriter(file, "Forge 3MF: $currentObjName")
+                        val file = File(outputDir, "${safeName}_${partIndex}.stl")
+                        StreamingStlWriter(file, "Forge 3MF: $currentObjName").also { baseWriter = it }
                     }
 
                     writer.writeTriangle(
@@ -558,6 +653,11 @@ object ThreeMfImporter {
                         vertices[v2 * 3], vertices[v2 * 3 + 1], vertices[v2 * 3 + 2],
                         vertices[v3 * 3], vertices[v3 * 3 + 1], vertices[v3 * 3 + 2]
                     )
+                    totalTriCount++
+
+                    if (bucket > 0) {
+                        paintedTrisByBucket.getOrPut(bucket) { IntTriList() }.addTriangle(v1, v2, v3)
+                    }
                 }
             }
         }
@@ -568,56 +668,230 @@ object ThreeMfImporter {
                 activeGroupId = null
             } else if (tag == "mesh" && inMesh) {
                 inMesh = false
-                if (vertices.size > 65536) {
-                    vertices = FloatArray(3072)
-                }
-                vertexFloats = 0
+                val vertexCount = vertexFloats / 3
 
                 val pid = currentObjPid ?: dominantTriPid
                 val pindex = currentObjPindex ?: dominantTriPindex
                 val matHex = pid?.let { colorGroups[it]?.getOrNull(pindex ?: 0) }
 
-                val isMultiPainted = writersByBucket.size > 1
-                for ((bucket, writer) in writersByBucket) {
-                    val bounds = writer.finish() ?: continue
-                    val partLabel = if (isMultiPainted && bucket > 0) {
-                        "$currentObjName (Color $bucket)"
-                    } else {
-                        currentObjName
-                    }
+                val finishedBase = baseWriter
+                baseWriter = null
+                val baseBounds = finishedBase?.finish()
+
+                val wholeMeshBucket = if (
+                    paintedTrisByBucket.size == 1 &&
+                    totalTriCount > 0 &&
+                    paintedTrisByBucket.values.first().size / 3 == totalTriCount
+                ) {
+                    paintedTrisByBucket.keys.first()
+                } else {
+                    null
+                }
+
+                if (finishedBase != null && baseBounds != null) {
                     onPartFinished(
                         RawExtractedPart(
                             modelPath = modelPath,
                             id = currentObjId,
-                            name = partLabel,
-                            stlFile = writer.file,
-                            triangleCount = writer.triCount,
-                            bounds = bounds,
+                            name = currentObjName,
+                            stlFile = finishedBase.file,
+                            triangleCount = finishedBase.triCount,
+                            bounds = baseBounds,
                             materialIndex = pindex,
                             materialHex = matHex,
-                            paintExtruder1Based = if (bucket > 0) bucket else null
+                            paintExtruder1Based = wholeMeshBucket,
+                            isPaintedInlay = false
                         )
                     )
                     partIndex++
                 }
-                writersByBucket.clear()
+
+                if (wholeMeshBucket == null && paintedTrisByBucket.isNotEmpty()) {
+                    val safeName = currentObjName.replace(Regex("[^A-Za-z0-9._-]"), "_")
+                    for ((bucket, triList) in paintedTrisByBucket) {
+                        if (triList.size < 3) continue
+                        val inlayFile = File(outputDir, "${safeName}_${partIndex}_c$bucket.stl")
+                        val (inlayBounds, inlayTris) = writeThickenedInlayStl(
+                            vertices = vertices,
+                            vertexCount = vertexCount,
+                            triList = triList,
+                            outFile = inlayFile,
+                            label = "Forge 3MF Inlay: $currentObjName"
+                        ) ?: continue
+
+                        onPartFinished(
+                            RawExtractedPart(
+                                modelPath = modelPath,
+                                id = currentObjId,
+                                name = "$currentObjName (Color $bucket)",
+                                stlFile = inlayFile,
+                                triangleCount = inlayTris,
+                                bounds = inlayBounds,
+                                materialIndex = pindex,
+                                materialHex = matHex,
+                                paintExtruder1Based = bucket,
+                                isPaintedInlay = true
+                            )
+                        )
+                        partIndex++
+                    }
+                }
+
+                paintedTrisByBucket.clear()
+                if (vertices.size > 65536) {
+                    vertices = FloatArray(3072)
+                }
+                vertexFloats = 0
             }
         }
 
-        private fun decodePaintColorExtruder(paintAttr: String?): Int {
-            if (paintAttr.isNullOrBlank()) return 0
-            val upper = paintAttr.trim().uppercase()
-            return when (upper) {
-                "4" -> 1
-                "8" -> 2
-                "C" -> 3
-                "1C", "0C" -> 4
-                else -> {
-                    val last = upper.lastOrNull()?.digitToIntOrNull(16) ?: return 0
-                    val code = (last shr 2) and 0x3
-                    if (code == 0) 1 else code
+        /**
+         * Extrudes a painted surface patch inward along smoothed outward normals (-1.4 mm inward,
+         * +0.02 mm outward) and stitches every boundary half-edge into a closed, watertight solid
+         * slab so CuraEngine carves surface paint details cleanly without non-manifold warnings.
+         */
+        private fun writeThickenedInlayStl(
+            vertices: FloatArray,
+            vertexCount: Int,
+            triList: IntTriList,
+            outFile: File,
+            label: String,
+            outwardBias: Float = 0.02f,
+            inwardDepth: Float = 1.4f
+        ): Pair<BoundingBox, Int>? {
+            if (vertexCount <= 0 || triList.size < 3) return null
+            val normAccum = FloatArray(vertexCount * 3)
+            val edgeSet = HashSet<Long>(triList.size * 2)
+
+            var i = 0
+            while (i + 2 < triList.size) {
+                val a = triList.data[i]
+                val b = triList.data[i + 1]
+                val c = triList.data[i + 2]
+                i += 3
+
+                val ax = vertices[a * 3]; val ay = vertices[a * 3 + 1]; val az = vertices[a * 3 + 2]
+                val bx = vertices[b * 3]; val by = vertices[b * 3 + 1]; val bz = vertices[b * 3 + 2]
+                val cx = vertices[c * 3]; val cy = vertices[c * 3 + 1]; val cz = vertices[c * 3 + 2]
+
+                val ux = bx - ax; val uy = by - ay; val uz = bz - az
+                val vx = cx - ax; val vy = cy - ay; val vz = cz - az
+                val nx = uy * vz - uz * vy
+                val ny = uz * vx - ux * vz
+                val nz = ux * vy - uy * vx
+
+                normAccum[a * 3] += nx; normAccum[a * 3 + 1] += ny; normAccum[a * 3 + 2] += nz
+                normAccum[b * 3] += nx; normAccum[b * 3 + 1] += ny; normAccum[b * 3 + 2] += nz
+                normAccum[c * 3] += nx; normAccum[c * 3 + 1] += ny; normAccum[c * 3 + 2] += nz
+
+                edgeSet.add(packEdge(a, b))
+                edgeSet.add(packEdge(b, c))
+                edgeSet.add(packEdge(c, a))
+            }
+
+            // Normalize accumulated normals per vertex
+            for (v in 0 until vertexCount) {
+                val nx = normAccum[v * 3]
+                val ny = normAccum[v * 3 + 1]
+                val nz = normAccum[v * 3 + 2]
+                val len = sqrt(nx * nx + ny * ny + nz * nz)
+                if (len > 1e-8f) {
+                    normAccum[v * 3] = nx / len
+                    normAccum[v * 3 + 1] = ny / len
+                    normAccum[v * 3 + 2] = nz / len
                 }
             }
+
+            val writer = StreamingStlWriter(outFile, label)
+
+            fun fx(v: Int) = vertices[v * 3] + outwardBias * normAccum[v * 3]
+            fun fy(v: Int) = vertices[v * 3 + 1] + outwardBias * normAccum[v * 3 + 1]
+            fun fz(v: Int) = vertices[v * 3 + 2] + outwardBias * normAccum[v * 3 + 2]
+            fun bx(v: Int) = vertices[v * 3] - inwardDepth * normAccum[v * 3]
+            fun by(v: Int) = vertices[v * 3 + 1] - inwardDepth * normAccum[v * 3 + 1]
+            fun bz(v: Int) = vertices[v * 3 + 2] - inwardDepth * normAccum[v * 3 + 2]
+
+            i = 0
+            while (i + 2 < triList.size) {
+                val a = triList.data[i]
+                val b = triList.data[i + 1]
+                val c = triList.data[i + 2]
+                i += 3
+
+                // Front face (CCW outward)
+                writer.writeTriangle(fx(a), fy(a), fz(a), fx(b), fy(b), fz(b), fx(c), fy(c), fz(c))
+                // Back face (reversed winding, facing inward)
+                writer.writeTriangle(bx(a), by(a), bz(a), bx(c), by(c), bz(c), bx(b), by(b), bz(b))
+            }
+
+            // Stitch boundary rim walls for every naked directed edge (a -> b)
+            for (packed in edgeSet) {
+                val a = (packed ushr 32).toInt()
+                val b = packed.toInt()
+                if (!edgeSet.contains(packEdge(b, a))) {
+                    writer.writeTriangle(fx(a), fy(a), fz(a), bx(a), by(a), bz(a), bx(b), by(b), bz(b))
+                    writer.writeTriangle(fx(a), fy(a), fz(a), bx(b), by(b), bz(b), fx(b), fy(b), fz(b))
+                }
+            }
+
+            val bounds = writer.finish() ?: return null
+            return bounds to writer.triCount
+        }
+
+        private fun packEdge(a: Int, b: Int): Long =
+            (a.toLong() shl 32) or (b.toLong() and 0xFFFFFFFFL)
+
+        /**
+         * Exact PrusaSlicer / OrcaSlicer / Bambu Studio TriangleSelector nibble-tree deserializer.
+         * Reads hex nibbles right-to-left, computes area weights for subdivided triangles, and
+         * returns the dominant state (0 = base/unpainted, 1..15 = 1-based extruder).
+         */
+        private fun decodePaintColorExtruder(paintAttr: String?): Int {
+            if (paintAttr.isNullOrBlank()) return 0
+            val s = paintAttr.trim()
+            val nibbles = IntArray(s.length)
+            var len = 0
+            for (k in s.length - 1 downTo 0) {
+                val v = s[k].digitToIntOrNull(16) ?: return 0
+                nibbles[len++] = v
+            }
+            if (len == 0) return 0
+
+            val weights = FloatArray(16)
+            var idx = 0
+
+            fun parse(weight: Float) {
+                if (idx >= len) return
+                val n = nibbles[idx++]
+                val splitSides = n and 0x3
+                if (splitSides == 0) {
+                    var state = (n ushr 2) and 0x3
+                    if (state == 3 && idx < len) {
+                        state = 3 + nibbles[idx++]
+                    }
+                    if (state in weights.indices) {
+                        weights[state] += weight
+                    }
+                } else {
+                    val children = splitSides + 1
+                    val childW = weight / children
+                    for (c in 0 until children) {
+                        parse(childW)
+                    }
+                }
+            }
+
+            parse(1.0f)
+
+            var bestState = 0
+            var bestWeight = -1f
+            for (st in weights.indices) {
+                if (weights[st] > bestWeight) {
+                    bestWeight = weights[st]
+                    bestState = st
+                }
+            }
+            return bestState
         }
     }
 }

@@ -19,6 +19,7 @@ import com.forge.creator5.slicer.SliceConfig
 import com.forge.creator5.slicer.SliceResult
 import com.forge.creator5.slicer.StlUtils
 import com.forge.creator5.slicer.SupportMode
+import com.forge.creator5.slicer.SupportStructure
 import com.forge.creator5.slicer.ThreeMfImporter
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -38,8 +39,10 @@ data class SlicerUiState(
     val quality: QualityPreset = QualityPreset.STANDARD,
     val infillPercent: Int = 15,
     val supportMode: SupportMode = SupportMode.NONE,
+    val supportStructure: SupportStructure = SupportStructure.NORMAL,
     val supportToolhead: Int? = null,
     val adhesion: AdhesionMode = AdhesionMode.SKIRT,
+    val primeTowerEnabled: Boolean = true,
     val isImporting: Boolean = false,
     val isSlicing: Boolean = false,
     val sliceStage: String = "",
@@ -67,8 +70,10 @@ class SlicerViewModel(application: Application) : AndroidViewModel(application) 
     fun setQuality(q: QualityPreset) = _uiState.update { it.copy(quality = q, sliceResult = null) }
     fun setInfill(pct: Int) = _uiState.update { it.copy(infillPercent = pct.coerceIn(0, 100), sliceResult = null) }
     fun setSupportMode(m: SupportMode) = _uiState.update { it.copy(supportMode = m, sliceResult = null) }
+    fun setSupportStructure(st: SupportStructure) = _uiState.update { it.copy(supportStructure = st, sliceResult = null) }
     fun setSupportToolhead(t: Int?) = _uiState.update { it.copy(supportToolhead = t, sliceResult = null) }
     fun setAdhesion(a: AdhesionMode) = _uiState.update { it.copy(adhesion = a, sliceResult = null) }
+    fun setPrimeTowerEnabled(enabled: Boolean) = _uiState.update { it.copy(primeTowerEnabled = enabled, sliceResult = null) }
     fun setViewportMode(mode: ViewportMode) = _uiState.update { it.copy(viewportMode = mode) }
     fun setMaxVisibleLayer(layer: Int) = _uiState.update { it.copy(maxVisibleLayer = layer.coerceAtLeast(0)) }
 
@@ -229,7 +234,7 @@ class SlicerViewModel(application: Application) : AndroidViewModel(application) 
                     when (detectedType) {
                         DetectedFileType.THREE_MF -> {
                             val batchDir = File(workspaceDir, "3mf_${System.currentTimeMillis()}")
-                            file.inputStream().use { ThreeMfImporter.import3mf(it, batchDir) }
+                            ThreeMfImporter.import3mf(file, batchDir)
                         }
                         DetectedFileType.STL -> {
                             val summary = StlUtils.inspect(file)
@@ -328,8 +333,10 @@ class SlicerViewModel(application: Application) : AndroidViewModel(application) 
             quality = s.quality,
             infillPercent = s.infillPercent,
             supportMode = s.supportMode,
+            supportStructure = s.supportStructure,
             supportToolhead = s.supportToolhead,
-            adhesion = s.adhesion
+            adhesion = s.adhesion,
+            primeTowerEnabled = s.primeTowerEnabled
         )
 
         val baseName = s.parts.firstOrNull()?.name
@@ -460,14 +467,14 @@ class SlicerViewModel(application: Application) : AndroidViewModel(application) 
         ) {
             var hasModelXml = false
             runCatching {
-                ZipInputStream(file.inputStream()).use { zip ->
-                    while (true) {
-                        val e = zip.nextEntry ?: break
+                java.util.zip.ZipFile(file).use { zip ->
+                    val entries = zip.entries()
+                    while (entries.hasMoreElements()) {
+                        val e = entries.nextElement()
                         if (e.name.lowercase().endsWith(".model")) {
                             hasModelXml = true
                             break
                         }
-                        zip.closeEntry()
                     }
                 }
             }

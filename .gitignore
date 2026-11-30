@@ -10,6 +10,7 @@ android/keystore/
 *.gcode
 *.apk
 *.aab
+testmodel/
 tools/phase0/*_report.json
 
 # Python

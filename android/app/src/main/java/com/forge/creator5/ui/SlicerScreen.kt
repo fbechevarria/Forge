@@ -35,6 +35,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
@@ -53,6 +54,7 @@ import com.forge.creator5.slicer.MeshPart
 import com.forge.creator5.slicer.QualityPreset
 import com.forge.creator5.slicer.StlUtils
 import com.forge.creator5.slicer.SupportMode
+import com.forge.creator5.slicer.SupportStructure
 import java.io.File
 
 @Composable
@@ -66,7 +68,9 @@ fun SlicerScreen(
     onQualityChange: (QualityPreset) -> Unit,
     onInfillChange: (Int) -> Unit,
     onSupportModeChange: (SupportMode) -> Unit,
+    onSupportStructureChange: (SupportStructure) -> Unit,
     onAdhesionChange: (AdhesionMode) -> Unit,
+    onPrimeTowerChange: (Boolean) -> Unit,
     onViewportModeChange: (ViewportMode) -> Unit,
     onMaxVisibleLayerChange: (Int) -> Unit,
     onRotateBy: (Float, Float, Float) -> Unit,
@@ -226,7 +230,9 @@ fun SlicerScreen(
                 onQualityChange = onQualityChange,
                 onInfillChange = onInfillChange,
                 onSupportModeChange = onSupportModeChange,
-                onAdhesionChange = onAdhesionChange
+                onSupportStructureChange = onSupportStructureChange,
+                onAdhesionChange = onAdhesionChange,
+                onPrimeTowerChange = onPrimeTowerChange
             )
         }
 
@@ -428,7 +434,9 @@ private fun SliceSettingsCard(
     onQualityChange: (QualityPreset) -> Unit,
     onInfillChange: (Int) -> Unit,
     onSupportModeChange: (SupportMode) -> Unit,
-    onAdhesionChange: (AdhesionMode) -> Unit
+    onSupportStructureChange: (SupportStructure) -> Unit,
+    onAdhesionChange: (AdhesionMode) -> Unit,
+    onPrimeTowerChange: (Boolean) -> Unit
 ) {
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -473,6 +481,19 @@ private fun SliceSettingsCard(
                 }
             }
 
+            if (state.supportMode != SupportMode.NONE) {
+                Text("Support Style", style = MaterialTheme.typography.labelMedium)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    SupportStructure.entries.forEach { st ->
+                        FilterChip(
+                            selected = state.supportStructure == st,
+                            onClick = { onSupportStructureChange(st) },
+                            label = { Text(st.displayName) }
+                        )
+                    }
+                }
+            }
+
             Text("Bed Adhesion", style = MaterialTheme.typography.labelMedium)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 AdhesionMode.entries.forEach { a ->
@@ -482,6 +503,30 @@ private fun SliceSettingsCard(
                         label = { Text(a.displayName) }
                     )
                 }
+            }
+
+            val usedToolCount = state.parts.map { it.toolhead }.distinct().size
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Prime Tower", style = MaterialTheme.typography.labelMedium)
+                    Text(
+                        text = if (usedToolCount > 1) {
+                            "Re-primes nozzle pressure after toolhead switches"
+                        } else {
+                            "Auto-used only when 2+ toolheads are assigned"
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Switch(
+                    checked = state.primeTowerEnabled,
+                    onCheckedChange = onPrimeTowerChange
+                )
             }
         }
     }
