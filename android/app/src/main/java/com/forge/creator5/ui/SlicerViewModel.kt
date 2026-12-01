@@ -8,7 +8,7 @@ import androidx.lifecycle.viewModelScope
 import com.forge.creator5.lan.Creator5Detail
 import com.forge.creator5.slicer.AdhesionMode
 import com.forge.creator5.slicer.BoundingBox
-import com.forge.creator5.slicer.CuraEngineRunner
+import com.forge.creator5.slicer.ForgeSlicerRunner
 import com.forge.creator5.slicer.GcodePreviewData
 import com.forge.creator5.slicer.GcodePreviewParser
 import com.forge.creator5.slicer.MaterialPreset
@@ -54,20 +54,33 @@ data class SlicerUiState(
     val viewportMode: ViewportMode = ViewportMode.MODEL_3D,
     val maxVisibleLayer: Int = 0,
     val engineReady: Boolean = false,
+    val engineInitError: String? = null,
     val errorMessage: String? = null
 )
 
 class SlicerViewModel(application: Application) : AndroidViewModel(application) {
 
-    private val runner = CuraEngineRunner(application)
+    private val runner = ForgeSlicerRunner(application)
     private val workspaceDir = File(application.cacheDir, "forge_slicer_workspace").apply { mkdirs() }
 
-    private val _uiState = MutableStateFlow(
-        SlicerUiState(engineReady = runner.isEngineBundled())
-    )
+    private val _uiState = MutableStateFlow(SlicerUiState())
     val uiState: StateFlow<SlicerUiState> = _uiState.asStateFlow()
 
     private var sliceJob: Job? = null
+    private var source3mfFile: File? = null
+    private var source3mfEligibleForNative: Boolean = false
+
+    init {
+        viewModelScope.launch(Dispatchers.IO) {
+            val res = runner.ensureInitialized()
+            _uiState.update {
+                it.copy(
+                    engineReady = res.isSuccess,
+                    engineInitError = res.exceptionOrNull()?.message
+                )
+            }
+        }
+    }
 
     fun setQuality(q: QualityPreset) = _uiState.update { it.copy(quality = q, sliceResult = null, saveStatusMessage = null) }
     fun setInfill(pct: Int) = _uiState.update { it.copy(infillPercent = pct.coerceIn(0, 100), sliceResult = null, saveStatusMessage = null) }
@@ -138,12 +151,15 @@ class SlicerViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun removePart(partId: String) {
+        source3mfEligibleForNative = false
         _uiState.update { state ->
             state.copy(parts = state.parts.filterNot { it.id == partId }, sliceResult = null, saveStatusMessage = null)
         }
     }
 
     fun clearParts() {
+        source3mfFile = null
+        source3mfEligibleForNative = false
         _uiState.update {
             it.copy(
                 parts = emptyList(),
@@ -179,14 +195,19 @@ class SlicerViewModel(application: Application) : AndroidViewModel(application) 
 
         viewModelScope.launch {
             _uiState.update { it.copy(isImporting = true, errorMessage = null, sliceResult = null, saveStatusMessage = null) }
+            val plateWasEmpty = _uiState.value.parts.isEmpty()
+            var candidate3mf: File? = null
             val imported = withContext(Dispatchers.IO) {
                 runCatching {
                     val lower = fileName.lowercase()
                     if (lower.endsWith(".3mf")) {
-                        val batchDir = File(workspaceDir, "3mf_${System.currentTimeMillis()}")
+                        val batchDir = File(workspaceDir, "3mf_${System.currentTimeMillis()}").apply { mkdirs() }
+                        val saved3mf = File(workspaceDir, "source_${System.currentTimeMillis()}.3mf")
                         resolver.openInputStream(uri)?.use { stream ->
-                            ThreeMfImporter.import3mf(stream, batchDir)
+                            saved3mf.outputStream().use { stream.copyTo(it, 64 * 1024) }
                         } ?: error("Unable to open .3mf stream")
+                        candidate3mf = saved3mf
+                        ThreeMfImporter.import3mf(saved3mf, batchDir)
                     } else {
                         val outFile = File(workspaceDir, "${System.currentTimeMillis()}_$fileName")
                         resolver.openInputStream(uri)?.use { input ->
@@ -210,11 +231,20 @@ class SlicerViewModel(application: Application) : AndroidViewModel(application) 
 
             imported.onSuccess { newParts ->
                 if (newParts.isEmpty()) {
+                    candidate3mf?.delete()
                     _uiState.update { it.copy(isImporting = false, errorMessage = "No 3D meshes found in $fileName") }
                 } else {
+                    if (plateWasEmpty && candidate3mf != null) {
+                        source3mfFile = candidate3mf
+                        source3mfEligibleForNative = true
+                    } else {
+                        candidate3mf?.delete()
+                        source3mfEligibleForNative = false
+                    }
                     _uiState.update { it.copy(isImporting = false, parts = it.parts + newParts) }
                 }
             }.onFailure { err ->
+                candidate3mf?.delete()
                 _uiState.update { it.copy(isImporting = false, errorMessage = err.message ?: "Import failed") }
             }
         }
@@ -237,13 +267,17 @@ class SlicerViewModel(application: Application) : AndroidViewModel(application) 
                 )
             }
 
+            var candidate3mf: File? = null
             val imported = withContext(Dispatchers.IO) {
                 runCatching {
                     val detectedType = detectModelFileType(file)
                     when (detectedType) {
                         DetectedFileType.THREE_MF -> {
-                            val batchDir = File(workspaceDir, "3mf_${System.currentTimeMillis()}")
-                            ThreeMfImporter.import3mf(file, batchDir)
+                            val batchDir = File(workspaceDir, "3mf_${System.currentTimeMillis()}").apply { mkdirs() }
+                            val saved3mf = File(workspaceDir, "source_${System.currentTimeMillis()}.3mf")
+                            file.copyTo(saved3mf, overwrite = true)
+                            candidate3mf = saved3mf
+                            ThreeMfImporter.import3mf(saved3mf, batchDir)
                         }
                         DetectedFileType.STL -> {
                             val summary = StlUtils.inspect(file)
@@ -306,10 +340,19 @@ class SlicerViewModel(application: Application) : AndroidViewModel(application) 
 
             imported.onSuccess { newParts ->
                 if (newParts.isEmpty()) {
+                    candidate3mf?.delete()
                     _uiState.update {
                         it.copy(isImporting = false, errorMessage = "No .stl or .3mf meshes found inside ${file.name}")
                     }
                 } else {
+                    if (replaceExisting && candidate3mf != null) {
+                        source3mfFile = candidate3mf
+                        source3mfEligibleForNative = true
+                    } else {
+                        candidate3mf?.delete()
+                        source3mfFile = if (replaceExisting) null else source3mfFile
+                        source3mfEligibleForNative = false
+                    }
                     _uiState.update { state ->
                         state.copy(
                             isImporting = false,
@@ -318,6 +361,7 @@ class SlicerViewModel(application: Application) : AndroidViewModel(application) 
                     }
                 }
             }.onFailure { err ->
+                candidate3mf?.delete()
                 _uiState.update { it.copy(isImporting = false, errorMessage = err.message ?: "Import failed") }
             }
         }
@@ -344,9 +388,9 @@ class SlicerViewModel(application: Application) : AndroidViewModel(application) 
             val modelHex = s.parts
                 .firstOrNull { it.toolhead == idx && !it.sourceColorHex.isNullOrBlank() }
                 ?.sourceColorHex
-            CuraEngineRunner.normalizeHexColor(printerHex)
-                ?: CuraEngineRunner.normalizeHexColor(modelHex)
-                ?: CuraEngineRunner.DEFAULT_TOOLHEAD_COLORS[idx]
+            ForgeSlicerRunner.normalizeHexColor(printerHex)
+                ?: ForgeSlicerRunner.normalizeHexColor(modelHex)
+                ?: ForgeSlicerRunner.DEFAULT_TOOLHEAD_COLORS[idx]
         }
 
         val config = SliceConfig(
@@ -367,13 +411,16 @@ class SlicerViewModel(application: Application) : AndroidViewModel(application) 
             ?.take(32)
             ?.ifBlank { "forge_c5" } ?: "forge_c5"
         val outFile = File(workspaceDir, "${baseName}_${System.currentTimeMillis() % 10000}.gcode")
+        val native3mf = source3mfFile?.takeIf { source3mfEligibleForNative && it.exists() }
+        val hasRotOrScale = s.transform.rotX != 0f || s.transform.rotY != 0f ||
+            s.transform.rotZ != 0f || s.transform.scalePercent != 100f
 
         sliceJob?.cancel()
         sliceJob = viewModelScope.launch {
             _uiState.update {
                 it.copy(
                     isSlicing = true,
-                    sliceStage = "Applying orientation & scale...",
+                    sliceStage = "Preparing 3D model...",
                     sliceProgress = 0.02f,
                     sliceResult = null,
                     saveStatusMessage = null,
@@ -381,54 +428,63 @@ class SlicerViewModel(application: Application) : AndroidViewModel(application) 
                 )
             }
 
-            // Bake Rotate / Scale / Move X-Y into temporary binary STLs so CuraEngine slices exact 3D placement
-            val bakedParts = withContext(Dispatchers.IO) {
-                val combined = BoundingBox(
-                    minX = s.parts.minOf { it.bounds.minX },
-                    minY = s.parts.minOf { it.bounds.minY },
-                    minZ = s.parts.minOf { it.bounds.minZ },
-                    maxX = s.parts.maxOf { it.bounds.maxX },
-                    maxY = s.parts.maxOf { it.bounds.maxY },
-                    maxZ = s.parts.maxOf { it.bounds.maxZ }
-                )
-                val pivotX = (combined.minX + combined.maxX) / 2f
-                val pivotY = (combined.minY + combined.maxY) / 2f
-                val pivotZ = (combined.minZ + combined.maxZ) / 2f
-                val rotBounds = StlUtils.computeRotatedBounds(combined, s.transform)
-                // Clamp X/Y offset so the sliced model stays safely inside the 256x256mm bed
-                val maxOffX = (128f - rotBounds.sizeX / 2f - 2f).coerceAtLeast(0f)
-                val maxOffY = (128f - rotBounds.sizeY / 2f - 2f).coerceAtLeast(0f)
-                val clampedTransform = s.transform.copy(
-                    offsetX = s.transform.offsetX.coerceIn(-maxOffX, maxOffX),
-                    offsetY = s.transform.offsetY.coerceIn(-maxOffY, maxOffY)
-                )
-                val bakeDir = File(workspaceDir, "baked_${System.currentTimeMillis()}").apply { mkdirs() }
-
-                s.parts.mapIndexed { idx, part ->
-                    val bakedFile = File(bakeDir, "part_$idx.stl")
-                    // CuraEngine adds (+128, +128) internally when machine_center_is_zero=false,
-                    // so input mesh origin (0, 0) lands dead center at (128, 128) on the Creator 5 bed.
-                    val newBounds = StlUtils.writeTransformedBinaryStl(
-                        inFile = part.stlFile,
-                        outFile = bakedFile,
-                        pivotX = pivotX,
-                        pivotY = pivotY,
-                        pivotZ = pivotZ,
-                        transform = clampedTransform,
-                        dropMinZ = rotBounds.minZ,
-                        bedCenterX = 0f,
-                        bedCenterY = 0f
+            // Bake Rotate / Scale / Move X-Y into temporary binary STLs centered on (128, 128)
+            // whenever slicing from STLs or falling back from a rotated multi-object .3mf.
+            val bakedParts = if (native3mf == null || hasRotOrScale) {
+                withContext(Dispatchers.IO) {
+                    val combined = BoundingBox(
+                        minX = s.parts.minOf { it.bounds.minX },
+                        minY = s.parts.minOf { it.bounds.minY },
+                        minZ = s.parts.minOf { it.bounds.minZ },
+                        maxX = s.parts.maxOf { it.bounds.maxX },
+                        maxY = s.parts.maxOf { it.bounds.maxY },
+                        maxZ = s.parts.maxOf { it.bounds.maxZ }
                     )
-                    part.copy(stlFile = bakedFile, bounds = newBounds)
+                    val pivotX = (combined.minX + combined.maxX) / 2f
+                    val pivotY = (combined.minY + combined.maxY) / 2f
+                    val pivotZ = (combined.minZ + combined.maxZ) / 2f
+                    val rotBounds = StlUtils.computeRotatedBounds(combined, s.transform)
+                    // Clamp X/Y offset so the sliced model stays safely inside the 256x256mm bed
+                    val maxOffX = (128f - rotBounds.sizeX / 2f - 2f).coerceAtLeast(0f)
+                    val maxOffY = (128f - rotBounds.sizeY / 2f - 2f).coerceAtLeast(0f)
+                    val clampedTransform = s.transform.copy(
+                        offsetX = s.transform.offsetX.coerceIn(-maxOffX, maxOffX),
+                        offsetY = s.transform.offsetY.coerceIn(-maxOffY, maxOffY)
+                    )
+                    val bakeDir = File(workspaceDir, "baked_${System.currentTimeMillis()}").apply { mkdirs() }
+
+                    s.parts.mapIndexed { idx, part ->
+                        val bakedFile = File(bakeDir, "part_$idx.stl")
+                        // libslic3r uses literal 0..256 bed coordinates, so bed center is (128, 128).
+                        val newBounds = StlUtils.writeTransformedBinaryStl(
+                            inFile = part.stlFile,
+                            outFile = bakedFile,
+                            pivotX = pivotX,
+                            pivotY = pivotY,
+                            pivotZ = pivotZ,
+                            transform = clampedTransform,
+                            dropMinZ = rotBounds.minZ,
+                            bedCenterX = 128f,
+                            bedCenterY = 128f
+                        )
+                        part.copy(stlFile = bakedFile, bounds = newBounds)
+                    }
                 }
+            } else {
+                s.parts
             }
 
             val bakedConfig = config.copy(
                 parts = bakedParts,
-                centerOnBed = false // Already positioned at (128 + offsetX, 128 + offsetY, Z=0)
+                centerOnBed = false
             )
 
-            val result = runner.slice(bakedConfig, outFile) { prog ->
+            val result = runner.slice(
+                config = bakedConfig,
+                outputGcode = outFile,
+                source3mfFile = native3mf,
+                transform = s.transform
+            ) { prog ->
                 _uiState.update { it.copy(sliceStage = prog.stage, sliceProgress = prog.fraction) }
             }
 

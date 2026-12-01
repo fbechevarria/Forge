@@ -129,14 +129,14 @@ fun SlicerScreen(
             }
         }
 
-        if (!state.engineReady) {
+        state.engineInitError?.let { initErr ->
             item {
                 Card(
                     colors = CardDefaults.cardColors(containerColor = Color(0xFF332611)),
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text(
-                        text = "Native CuraEngine binary (libcuraengine.so) not bundled yet. Run native/curaengine-android/build_curaengine_android.sh to enable on-device slicing.",
+                        text = "PrusaSlicer native engine unavailable: $initErr",
                         color = Color(0xFFFCD34D),
                         style = MaterialTheme.typography.bodySmall,
                         modifier = Modifier.padding(12.dp)

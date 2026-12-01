@@ -43,15 +43,15 @@ object GcodePreviewParser {
         var curZ = 0f
         var curE = 0f
 
-        var currentLayerIdx = 0
         var currentLayerZ = 0f
-        val layerBuilders = mutableListOf<Pair<Float, Array<FloatList>>>()
+        var pendingLayerZ: Float? = null
+        val layerBuilders = mutableListOf<LayerBuilder>()
 
-        fun ensureLayer(z: Float): Array<FloatList> {
+        fun ensureLayer(z: Float): LayerBuilder {
             if (layerBuilders.isEmpty()) {
-                layerBuilders.add(z to Array(4) { FloatList() })
+                layerBuilders.add(LayerBuilder(z = z, hasZFromExtrusion = true))
             }
-            return layerBuilders.last().second
+            return layerBuilders.last()
         }
 
         var g1Counter = 0
@@ -61,10 +61,26 @@ object GcodePreviewParser {
             for (raw in lines) {
                 val line = raw.substringBefore(';').trim()
                 if (line.isEmpty()) {
-                    if (raw.startsWith(";LAYER:") || raw.startsWith(";LAYER_CHANGE")) {
-                        if (layerBuilders.isNotEmpty() && layerBuilders.last().second.any { it.size > 0 }) {
-                            currentLayerIdx++
-                            layerBuilders.add(curZ to Array(4) { FloatList() })
+                    val trimmedRaw = raw.trim()
+                    when {
+                        trimmedRaw.startsWith(";LAYER:") || trimmedRaw.startsWith(";LAYER_CHANGE") -> {
+                            if (layerBuilders.isNotEmpty() && layerBuilders.last().hasSegments()) {
+                                layerBuilders.add(
+                                    LayerBuilder(
+                                        z = pendingLayerZ ?: curZ,
+                                        hasZFromExtrusion = false
+                                    )
+                                )
+                            }
+                            pendingLayerZ = null
+                        }
+                        trimmedRaw.startsWith(";Z:") -> {
+                            trimmedRaw.substringAfter(";Z:").trim().toFloatOrNull()?.let { parsedZ ->
+                                pendingLayerZ = parsedZ
+                                if (layerBuilders.isNotEmpty() && !layerBuilders.last().hasSegments()) {
+                                    layerBuilders.last().z = parsedZ
+                                }
+                            }
                         }
                     }
                     continue
@@ -95,18 +111,23 @@ object GcodePreviewParser {
                         if (isExtruding && (nx != curX || ny != curY)) {
                             // Detect layer rise even if slicer omitted ;LAYER: comments
                             if (nz > currentLayerZ + 0.04f && layerBuilders.isNotEmpty() &&
-                                layerBuilders.last().second.any { it.size > 0 }
+                                layerBuilders.last().hasSegments()
                             ) {
-                                currentLayerIdx++
                                 currentLayerZ = nz
-                                layerBuilders.add(nz to Array(4) { FloatList() })
+                                layerBuilders.add(LayerBuilder(z = nz, hasZFromExtrusion = true))
                             } else if (layerBuilders.isEmpty()) {
                                 currentLayerZ = nz
                             }
 
+                            val layer = ensureLayer(nz)
+                            if (!layer.hasZFromExtrusion) {
+                                layer.z = nz
+                                layer.hasZFromExtrusion = true
+                                currentLayerZ = nz
+                            }
+
                             if (g1Counter % stride == 0) {
-                                val toolLists = ensureLayer(nz)
-                                val list = toolLists[currentTool]
+                                val list = layer.tools[currentTool]
                                 list.add6(curX, curY, nz, nx, ny, nz)
                                 keptSegments++
                             }
@@ -125,18 +146,26 @@ object GcodePreviewParser {
         }
 
         val layers = mutableListOf<GcodeLayerSegments>()
-        for ((z, arr) in layerBuilders) {
+        for (builder in layerBuilders) {
             val map = buildMap {
                 for (t in 0..3) {
-                    if (arr[t].size > 0) put(t, arr[t].toFloatArray())
+                    if (builder.tools[t].size > 0) put(t, builder.tools[t].toFloatArray())
                 }
             }
             if (map.isNotEmpty()) {
-                layers.add(GcodeLayerSegments(layerIndex = layers.size, zHeight = z, segmentsByTool = map))
+                layers.add(GcodeLayerSegments(layerIndex = layers.size, zHeight = builder.z, segmentsByTool = map))
             }
         }
 
         return GcodePreviewData(layers = layers, totalSegments = keptSegments)
+    }
+
+    private class LayerBuilder(
+        var z: Float,
+        var hasZFromExtrusion: Boolean,
+        val tools: Array<FloatList> = Array(4) { FloatList() }
+    ) {
+        fun hasSegments(): Boolean = tools.any { it.size > 0 }
     }
 
     private fun parseAxis(line: String, axis: Char): Float? {

@@ -182,8 +182,8 @@ object StlUtils {
     }
 
     /**
-     * Streams a binary STL through (center -> scale -> rotate X/Y/Z -> drop Z=0 -> translate to bed X/Y)
-     * in O(1) memory, so CuraEngine slices at the exact orientation, scale, and position shown in 3D.
+     * Streams a binary or ASCII STL through (center -> scale -> rotate X/Y/Z -> drop Z=0 -> translate to bed X/Y)
+     * in O(1) memory, producing a binary STL at the exact orientation, scale, and position shown in 3D.
      */
     fun writeTransformedBinaryStl(
         inFile: File,
@@ -197,10 +197,6 @@ object StlUtils {
         bedCenterY: Float = 0f
     ): BoundingBox {
         val summary = inspect(inFile)
-        if (!summary.isBinary) {
-            inFile.copyTo(outFile, overwrite = true)
-            return summary.bounds
-        }
 
         val s = transform.scaleFactor
         val rx = Math.toRadians(transform.rotX.toDouble())
@@ -237,53 +233,101 @@ object StlUtils {
         val label = "Forge Transformed STL".toByteArray(Charsets.US_ASCII)
         System.arraycopy(label, 0, header, 0, minOf(label.size, 80))
         val countBuf = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(triCount).array()
-
-        val inTri = ByteArray(50)
-        val inBb = ByteBuffer.wrap(inTri).order(ByteOrder.LITTLE_ENDIAN)
         val outBb = ByteBuffer.allocate(50).order(ByteOrder.LITTLE_ENDIAN)
 
         var minX = Float.POSITIVE_INFINITY; var minY = Float.POSITIVE_INFINITY; var minZ = Float.POSITIVE_INFINITY
         var maxX = Float.NEGATIVE_INFINITY; var maxY = Float.NEGATIVE_INFINITY; var maxZ = Float.NEGATIVE_INFINITY
 
-        BufferedInputStream(FileInputStream(inFile), 64 * 1024).use { input ->
-            input.skip(84)
+        fun emitTransformedTriangle(
+            out: BufferedOutputStream,
+            ax: Float, ay: Float, az: Float,
+            bx: Float, by: Float, bz: Float,
+            cxIn: Float, cyIn: Float, czIn: Float
+        ) {
+            val (x1, y1, z1) = transformPoint(ax, ay, az)
+            val (x2, y2, z2) = transformPoint(bx, by, bz)
+            val (x3, y3, z3) = transformPoint(cxIn, cyIn, czIn)
+
+            val ux = x2 - x1; val uy = y2 - y1; val uz = z2 - z1
+            val vx = x3 - x1; val vy = y3 - y1; val vz = z3 - z1
+            val nx = uy * vz - uz * vy
+            val ny = uz * vx - ux * vz
+            val nz = ux * vy - uy * vx
+
+            outBb.clear()
+            outBb.putFloat(nx); outBb.putFloat(ny); outBb.putFloat(nz)
+            outBb.putFloat(x1); outBb.putFloat(y1); outBb.putFloat(z1)
+            outBb.putFloat(x2); outBb.putFloat(y2); outBb.putFloat(z2)
+            outBb.putFloat(x3); outBb.putFloat(y3); outBb.putFloat(z3)
+            outBb.putShort(0)
+            out.write(outBb.array())
+
+            if (x1 < minX) minX = x1; if (y1 < minY) minY = y1; if (z1 < minZ) minZ = z1
+            if (x1 > maxX) maxX = x1; if (y1 > maxY) maxY = y1; if (z1 > maxZ) maxZ = z1
+            if (x2 < minX) minX = x2; if (y2 < minY) minY = y2; if (z2 < minZ) minZ = z2
+            if (x2 > maxX) maxX = x2; if (y2 > maxY) maxY = y2; if (z2 > maxZ) maxZ = z2
+            if (x3 < minX) minX = x3; if (y3 < minY) minY = y3; if (z3 < minZ) minZ = z3
+            if (x3 > maxX) maxX = x3; if (y3 > maxY) maxY = y3; if (z3 > maxZ) maxZ = z3
+        }
+
+        if (summary.isBinary) {
+            val inTri = ByteArray(50)
+            val inBb = ByteBuffer.wrap(inTri).order(ByteOrder.LITTLE_ENDIAN)
+            BufferedInputStream(FileInputStream(inFile), 64 * 1024).use { input ->
+                input.skip(84)
+                BufferedOutputStream(FileOutputStream(outFile), 64 * 1024).use { out ->
+                    out.write(header)
+                    out.write(countBuf)
+
+                    repeat(triCount) {
+                        var offset = 0
+                        while (offset < 50) {
+                            val r = input.read(inTri, offset, 50 - offset)
+                            if (r <= 0) break
+                            offset += r
+                        }
+                        if (offset == 50) {
+                            emitTransformedTriangle(
+                                out,
+                                inBb.getFloat(12), inBb.getFloat(16), inBb.getFloat(20),
+                                inBb.getFloat(24), inBb.getFloat(28), inBb.getFloat(32),
+                                inBb.getFloat(36), inBb.getFloat(40), inBb.getFloat(44)
+                            )
+                        }
+                    }
+                }
+            }
+        } else {
+            val verts = FloatArray(9)
+            var vIdx = 0
+            val wsRe = Regex("\\s+")
             BufferedOutputStream(FileOutputStream(outFile), 64 * 1024).use { out ->
                 out.write(header)
                 out.write(countBuf)
-
-                repeat(triCount) {
-                    var offset = 0
-                    while (offset < 50) {
-                        val r = input.read(inTri, offset, 50 - offset)
-                        if (r <= 0) break
-                        offset += r
-                    }
-                    if (offset == 50) {
-                        val (x1, y1, z1) = transformPoint(inBb.getFloat(12), inBb.getFloat(16), inBb.getFloat(20))
-                        val (x2, y2, z2) = transformPoint(inBb.getFloat(24), inBb.getFloat(28), inBb.getFloat(32))
-                        val (x3, y3, z3) = transformPoint(inBb.getFloat(36), inBb.getFloat(40), inBb.getFloat(44))
-
-                        val ux = x2 - x1; val uy = y2 - y1; val uz = z2 - z1
-                        val vx = x3 - x1; val vy = y3 - y1; val vz = z3 - z1
-                        val nx = uy * vz - uz * vy
-                        val ny = uz * vx - ux * vz
-                        val nz = ux * vy - uy * vx
-
-                        outBb.clear()
-                        outBb.putFloat(nx); outBb.putFloat(ny); outBb.putFloat(nz)
-                        outBb.putFloat(x1); outBb.putFloat(y1); outBb.putFloat(z1)
-                        outBb.putFloat(x2); outBb.putFloat(y2); outBb.putFloat(z2)
-                        outBb.putFloat(x3); outBb.putFloat(y3); outBb.putFloat(z3)
-                        outBb.putShort(0)
-                        out.write(outBb.array())
-
-                        for ((vxOut, vyOut, vzOut) in listOf(Triple(x1, y1, z1), Triple(x2, y2, z2), Triple(x3, y3, z3))) {
-                            if (vxOut < minX) minX = vxOut
-                            if (vyOut < minY) minY = vyOut
-                            if (vzOut < minZ) minZ = vzOut
-                            if (vxOut > maxX) maxX = vxOut
-                            if (vyOut > maxY) maxY = vyOut
-                            if (vzOut > maxZ) maxZ = vzOut
+                inFile.bufferedReader().useLines { lines ->
+                    for (raw in lines) {
+                        val line = raw.trim()
+                        if (line.startsWith("vertex ")) {
+                            val parts = line.split(wsRe)
+                            if (parts.size >= 4) {
+                                val x = parts[1].toFloatOrNull() ?: continue
+                                val y = parts[2].toFloatOrNull() ?: continue
+                                val z = parts[3].toFloatOrNull() ?: continue
+                                val base = vIdx * 3
+                                verts[base] = x
+                                verts[base + 1] = y
+                                verts[base + 2] = z
+                                vIdx++
+                                if (vIdx == 3) {
+                                    emitTransformedTriangle(
+                                        out,
+                                        verts[0], verts[1], verts[2],
+                                        verts[3], verts[4], verts[5],
+                                        verts[6], verts[7], verts[8]
+                                    )
+                                    vIdx = 0
+                                }
+                            }
                         }
                     }
                 }

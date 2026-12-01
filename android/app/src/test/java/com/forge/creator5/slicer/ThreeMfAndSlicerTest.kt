@@ -8,6 +8,7 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.nio.file.Files
 import java.util.zip.ZipEntry
+import java.util.zip.ZipFile
 import java.util.zip.ZipOutputStream
 
 class ThreeMfAndSlicerTest {
@@ -79,7 +80,7 @@ class ThreeMfAndSlicerTest {
     }
 
     @Test
-    fun buildCommand_generatesValid4ToolheadCuraEngineArgs() {
+    fun buildCreator5Profile_generatesValid4ToolheadPrusaConfig() {
         val partA = MeshPart("1", "Body", File("/tmp/body.stl"), 100, BoundingBox(0f, 0f, 0f, 20f, 20f, 10f), toolhead = 0)
         val partB = MeshPart("2", "Trim", File("/tmp/trim.stl"), 50, BoundingBox(0f, 0f, 10f, 20f, 20f, 12f), toolhead = 3)
 
@@ -88,127 +89,108 @@ class ThreeMfAndSlicerTest {
             quality = QualityPreset.STANDARD,
             infillPercent = 20,
             supportMode = SupportMode.BUILDPLATE,
-            supportToolhead = 1
+            supportToolhead = 1,
+            adhesion = AdhesionMode.BRIM
         )
 
-        val cmd = CuraEngineRunner.buildCommand(
-            engineBinary = File("/data/libcuraengine.so"),
-            definitionsDir = File("/data/defs"),
-            config = config,
-            outputGcode = File("/tmp/out.gcode")
+        val profile = ForgeSlicerRunner.buildCreator5Profile(config)
+        assertEquals("0x0,256x0,256x256,0x256", profile.printerOptions["bed_shape"])
+        assertEquals("256", profile.printerOptions["max_print_height"])
+        assertEquals("klipper", profile.printerOptions["gcode_flavor"])
+        assertEquals("1", profile.printerOptions["use_relative_e_distances"])
+        assertEquals("0", profile.printerOptions["single_extruder_multi_material"])
+        assertTrue(profile.printerOptions["before_layer_gcode"].orEmpty().contains(";LAYER_CHANGE"))
+        assertTrue(profile.printerOptions["before_layer_gcode"].orEmpty().contains(";Z:[layer_z]"))
+        assertTrue(profile.printerOptions["start_gcode"].orEmpty().contains("SET_PRESSURE_ADVANCE"))
+        assertTrue(profile.printerOptions["end_gcode"].orEmpty().contains("M104 T3 S0"))
+        assertEquals("T[next_extruder]", profile.printerOptions["toolchange_gcode"])
+
+        assertEquals("0.2", profile.printOptions["layer_height"])
+        assertEquals("20%", profile.printOptions["fill_density"])
+        assertEquals("gyroid", profile.printOptions["fill_pattern"])
+        assertEquals("0", profile.printOptions["skirts"])
+        assertEquals("6", profile.printOptions["brim_width"])
+        assertEquals("1", profile.printOptions["support_material"])
+        assertEquals("1", profile.printOptions["support_material_buildplate_only"])
+        assertEquals("grid", profile.printOptions["support_material_style"])
+        // Support toolhead 1 (0-based) -> 2 (1-based in PrusaSlicer)
+        assertEquals("2", profile.printOptions["support_material_extruder"])
+        assertEquals("2", profile.printOptions["support_material_interface_extruder"])
+        assertEquals("1", profile.printOptions["wipe_tower"])
+
+        // Organic supports
+        val organicProfile = ForgeSlicerRunner.buildCreator5Profile(
+            config.copy(supportStructure = SupportStructure.TREE)
         )
+        assertEquals("organic", organicProfile.printOptions["support_material_style"])
 
-        assertTrue(cmd.contains("slice"))
-        assertTrue(cmd.contains("-e0"))
-        assertTrue(cmd.contains("-e3"))
-        assertTrue(cmd.contains("extruder_nr=0"))
-        assertTrue(cmd.contains("extruder_nr=3"))
-        assertTrue(cmd.contains("infill_line_distance=2.0000"))
-        assertTrue(cmd.contains("adhesion_extruder_nr=0"))
-        assertTrue(cmd.contains("support_extruder_nr=1"))
-        assertTrue(cmd.contains("support_infill_extruder_nr=1"))
-        assertTrue(cmd.contains("support_roof_enable=true"))
-        assertTrue(cmd.contains("support_top_distance=0.2"))
-        assertTrue(cmd.contains("material_initial_print_temperature=220"))
-        assertTrue(cmd.contains("material_final_print_temperature=220"))
-        assertTrue(cmd.contains("cool_fan_speed_min=100"))
-        assertTrue(cmd.contains("retraction_retract_speed=30"))
-        assertTrue(cmd.contains("switch_extruder_retraction_speed=30"))
-        assertTrue(cmd.contains("prime_tower_enable=true"))
-        assertTrue(cmd.contains("prime_tower_position_x=242"))
-        assertTrue(cmd.contains("prime_tower_brim_enable=true"))
-        assertTrue(cmd.contains("material_adhesion_tendency=0"))
-        assertTrue(cmd.contains("infill_pattern=gyroid"))
-        assertTrue(cmd.contains("switch_extruder_retraction_amount=1.2"))
-        assertTrue(cmd.contains("retraction_hop_enabled=true"))
-        assertTrue(cmd.contains("retraction_combing=noskin"))
-        assertTrue(cmd.contains("layer_height_0=0.2"))
-        assertTrue(cmd.contains("bridge_settings_enabled=true"))
-        assertTrue(cmd.contains("bridge_skin_speed=25"))
-        assertTrue(cmd.contains("bridge_fan_speed_2=100"))
-        assertTrue(cmd.contains("acceleration_enabled=true"))
-        assertTrue(cmd.contains("acceleration_wall_0=2500"))
-        assertTrue(cmd.contains("acceleration_travel=10000"))
-        assertTrue(cmd.contains("acceleration_layer_0=1500"))
-        assertTrue(cmd.contains("wall_overhang_angle=50"))
-        assertTrue(cmd.contains("wall_overhang_speed_factor=35"))
-        assertTrue(cmd.contains("cool_min_layer_time=8"))
-        assertTrue(cmd.contains("cool_min_speed=20"))
-        assertTrue(cmd.contains("alternate_carve_order=false"))
-        assertTrue(cmd.contains("infill_mesh_order=1"))
-        assertEquals("/tmp/out.gcode", cmd.last())
-
-        // Tree supports + painted inlay mesh carve precedence (infill_mesh_order=0)
-        val treeInlayCmd = CuraEngineRunner.buildCommand(
-            engineBinary = File("/data/libcuraengine.so"),
-            definitionsDir = File("/data/defs"),
-            config = config.copy(
-                parts = listOf(partA, partB.copy(isPaintedInlay = true)),
-                supportStructure = SupportStructure.TREE
-            ),
-            outputGcode = File("/tmp/out.gcode")
-        )
-        assertTrue(treeInlayCmd.contains("support_structure=tree"))
-        assertTrue(treeInlayCmd.contains("infill_mesh_order=0"))
-        assertTrue(treeInlayCmd.contains("support_infill_rate=0"))
-
-        // Verify -e<t> immediately precedes -l <stl> for each mesh part
-        val idxBodyL = cmd.indexOf("/tmp/body.stl")
-        assertTrue(idxBodyL >= 2)
-        assertEquals("-e0", cmd[idxBodyL - 2])
-        assertEquals("-l", cmd[idxBodyL - 1])
-        val idxTrimL = cmd.indexOf("/tmp/trim.stl")
-        assertTrue(idxTrimL >= 2)
-        assertEquals("-e3", cmd[idxTrimL - 2])
-        assertEquals("-l", cmd[idxTrimL - 1])
-
-        // T2+T3 print with no explicit supportToolhead: no T0 leakage anywhere
-        val partT2 = partA.copy(toolhead = 2)
+        // T2+T3 print with no explicit supportToolhead: defaults support to lowest toolhead (T2 -> 3)
         val t23Config = SliceConfig(
-            parts = listOf(partT2, partB),
+            parts = listOf(partA.copy(toolhead = 2), partB),
             quality = QualityPreset.STANDARD,
             infillPercent = 50,
             supportMode = SupportMode.BUILDPLATE,
             supportToolhead = null
         )
-        assertEquals(2, CuraEngineRunner.primaryToolhead(t23Config))
-        val t23Cmd = CuraEngineRunner.buildCommand(
-            engineBinary = File("/data/libcuraengine.so"),
-            definitionsDir = File("/data/defs"),
-            config = t23Config,
-            outputGcode = File("/tmp/out.gcode")
-        )
-        assertTrue(t23Cmd.contains("adhesion_extruder_nr=2"))
-        assertTrue(t23Cmd.contains("support_extruder_nr=2"))
-        assertTrue(t23Cmd.contains("support_infill_extruder_nr=2"))
-        assertTrue(t23Cmd.contains("support_extruder_nr_layer_0=2"))
-        assertTrue(t23Cmd.contains("support_interface_extruder_nr=2"))
-        assertTrue(t23Cmd.contains("support_roof_extruder_nr=2"))
-        assertTrue(t23Cmd.contains("support_bottom_extruder_nr=2"))
-        val e0Idx = t23Cmd.indexOf("-e0")
-        val e1Idx = t23Cmd.indexOf("-e1")
-        val e2Idx = t23Cmd.indexOf("-e2")
-        val e3Idx = t23Cmd.indexOf("-e3")
-        assertTrue(t23Cmd.subList(e0Idx, e1Idx).contains("material_adhesion_tendency=10"))
-        assertTrue(t23Cmd.subList(e2Idx, e3Idx).contains("material_adhesion_tendency=0"))
+        assertEquals(2, ForgeSlicerRunner.primaryToolhead(t23Config))
+        val t23Profile = ForgeSlicerRunner.buildCreator5Profile(t23Config)
+        assertEquals("3", t23Profile.printOptions["support_material_extruder"])
+        assertEquals("3", t23Profile.printOptions["support_material_interface_extruder"])
 
-        // Prime tower toggle OFF disables it even for multi-toolhead prints
-        val noTowerCmd = CuraEngineRunner.buildCommand(
-            engineBinary = File("/data/libcuraengine.so"),
-            definitionsDir = File("/data/defs"),
-            config = config.copy(primeTowerEnabled = false),
-            outputGcode = File("/tmp/out.gcode")
+        // Prime tower toggle OFF or single-toolhead disables wipe_tower
+        val noTower = ForgeSlicerRunner.buildCreator5Profile(config.copy(primeTowerEnabled = false))
+        assertEquals("0", noTower.printOptions["wipe_tower"])
+        val singleTool = ForgeSlicerRunner.buildCreator5Profile(
+            SliceConfig(parts = listOf(partA), primeTowerEnabled = true)
         )
-        assertTrue(noTowerCmd.contains("prime_tower_enable=false"))
+        assertEquals("0", singleTool.printOptions["wipe_tower"])
+    }
 
-        // Single-toolhead print auto-skips prime tower even when toggle is ON
-        val singleToolCmd = CuraEngineRunner.buildCommand(
-            engineBinary = File("/data/libcuraengine.so"),
-            definitionsDir = File("/data/defs"),
-            config = SliceConfig(parts = listOf(partA), primeTowerEnabled = true),
-            outputGcode = File("/tmp/out.gcode")
-        )
-        assertTrue(singleToolCmd.contains("prime_tower_enable=false"))
+    @Test
+    fun writeAssembly3mf_packagesMultiPartBinaryStlsWithExtruderMetadata() {
+        val dir = Files.createTempDirectory("forge_assembly_3mf").toFile()
+        try {
+            val stlA = File(dir, "base.stl")
+            val stlB = File(dir, "top.stl")
+            val boundsA = StlUtils.writeBinaryStl(
+                stlA,
+                "Base",
+                floatArrayOf(0f, 0f, 0f, 10f, 0f, 0f, 0f, 10f, 0f)
+            )
+            val boundsB = StlUtils.writeBinaryStl(
+                stlB,
+                "Top",
+                floatArrayOf(0f, 0f, 5f, 10f, 0f, 5f, 0f, 10f, 5f)
+            )
+            val partA = MeshPart("1", "BasePart", stlA, 1, boundsA, toolhead = 0)
+            val partB = MeshPart("2", "TopPart & <Trim>", stlB, 1, boundsB, toolhead = 3)
+            val dest3mf = File(dir, "assembly.3mf")
+
+            ForgeSlicerRunner.writeAssembly3mf(listOf(partA, partB), dest3mf)
+            assertTrue(dest3mf.exists() && dest3mf.length() > 0)
+
+            ZipFile(dest3mf).use { zip ->
+                val objModel = zip.getInputStream(zip.getEntry("3D/Objects/object_1.model"))
+                    .bufferedReader().readText()
+                val rootModel = zip.getInputStream(zip.getEntry("3D/3dmodel.model"))
+                    .bufferedReader().readText()
+                val settings = zip.getInputStream(zip.getEntry("Metadata/model_settings.config"))
+                    .bufferedReader().readText()
+
+                assertTrue(objModel.contains("<object id=\"1\" type=\"model\">"))
+                assertTrue(objModel.contains("<object id=\"2\" type=\"model\">"))
+                assertTrue(objModel.contains("<triangle v1=\"0\" v2=\"1\" v3=\"2\"/>"))
+                assertTrue(rootModel.contains("objectid=\"1\""))
+                assertTrue(rootModel.contains("objectid=\"2\""))
+                assertTrue(settings.contains("TopPart &amp; &lt;Trim&gt;"))
+                assertTrue(settings.contains("<part id=\"1\" subtype=\"normal_part\">"))
+                assertTrue(settings.contains("<metadata key=\"extruder\" value=\"1\"/>"))
+                assertTrue(settings.contains("<part id=\"2\" subtype=\"normal_part\">"))
+                assertTrue(settings.contains("<metadata key=\"extruder\" value=\"4\"/>"))
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
     }
 
     @Test
@@ -240,7 +222,42 @@ class ThreeMfAndSlicerTest {
     }
 
     @Test
-    fun writeTransformedBinaryStl_rotatesScalesMovesAndDropsToBed() {
+    fun gcodePreviewParser_handlesPrusaSlicerLayerChangeAndZComments() {
+        val sample = """
+            M83
+            T0
+            ;LAYER_CHANGE
+            ;Z:0.20
+            ;HEIGHT:0.20
+            G1 Z0.200 F1200
+            G0 X120 Y120
+            G1 X140 Y120 E0.8
+            ;LAYER_CHANGE
+            ;Z:0.40
+            ;HEIGHT:0.20
+            G1 Z0.400 F1200
+            T2
+            G0 X120 Y120
+            G1 X140 Y140 E0.9
+        """.trimIndent()
+
+        val tempFile = Files.createTempFile("forge_prusa_preview_", ".gcode").toFile()
+        try {
+            tempFile.writeText(sample)
+            val preview = GcodePreviewParser.parse(tempFile)
+            assertEquals(2, preview.layers.size)
+            assertEquals(0.20f, preview.layers[0].zHeight, 0.001f)
+            assertEquals(0.40f, preview.layers[1].zHeight, 0.001f)
+            assertTrue(preview.layers[0].segmentsByTool.containsKey(0))
+            assertTrue(preview.layers[1].segmentsByTool.containsKey(2))
+            assertEquals(2, ForgeSlicerRunner.countLayersInGcode(tempFile))
+        } finally {
+            tempFile.delete()
+        }
+    }
+
+    @Test
+    fun writeTransformedBinaryStl_rotatesScalesMovesAndDropsToBedForBinaryAndAscii() {
         val dir = Files.createTempDirectory("forge_xform_test").toFile()
         try {
             val inFile = File(dir, "in.stl")
@@ -251,7 +268,7 @@ class ThreeMfAndSlicerTest {
                 "Test",
                 floatArrayOf(0f, 0f, 0f, 10f, 0f, 0f, 0f, 20f, 0f)
             )
-            // Rotate +90 deg around X (Y becomes Z!), scale 200%, shift X by +15mm
+            // Rotate +90 deg around X (Y becomes Z!), scale 200%, shift X by +15mm around bed center (128, 128)
             val transform = PartTransform(rotX = 90f, scalePercent = 200f, offsetX = 15f, offsetY = -10f)
             val rotBounds = StlUtils.computeRotatedBounds(bounds, transform)
             val newBounds = StlUtils.writeTransformedBinaryStl(
@@ -261,15 +278,50 @@ class ThreeMfAndSlicerTest {
                 pivotY = (bounds.minY + bounds.maxY) / 2f,
                 pivotZ = (bounds.minZ + bounds.maxZ) / 2f,
                 transform = transform,
-                dropMinZ = rotBounds.minZ
+                dropMinZ = rotBounds.minZ,
+                bedCenterX = 128f,
+                bedCenterY = 128f
             )
 
-            // X size doubled: 10 -> 20, centered at 0 + 15 = 15 (CuraEngine adds +128 -> 143 on bed)
+            // X size doubled: 10 -> 20, centered at 128 + 15 = 143 on Creator 5 bed
             assertEquals(20f, newBounds.sizeX, 0.05f)
-            assertEquals(15f, (newBounds.minX + newBounds.maxX) / 2f, 0.05f)
+            assertEquals(143f, (newBounds.minX + newBounds.maxX) / 2f, 0.05f)
             // Y size (20) rotated into Z and doubled -> 40, dropped cleanly onto Z = 0
             assertEquals(0f, newBounds.minZ, 0.05f)
             assertEquals(40f, newBounds.sizeZ, 0.05f)
+
+            // Also verify ASCII STL input transforms and writes a binary STL centered at (128, 128)
+            val asciiIn = File(dir, "ascii.stl")
+            val asciiOut = File(dir, "ascii_out.stl")
+            asciiIn.writeText(
+                """
+                solid tri
+                  facet normal 0 0 1
+                    outer loop
+                      vertex 0 0 5
+                      vertex 10 0 5
+                      vertex 0 10 5
+                    endloop
+                  endfacet
+                endsolid tri
+                """.trimIndent()
+            )
+            val asciiSummary = StlUtils.inspect(asciiIn)
+            val asciiRot = StlUtils.computeRotatedBounds(asciiSummary.bounds, PartTransform())
+            val asciiOutBounds = StlUtils.writeTransformedBinaryStl(
+                inFile = asciiIn,
+                outFile = asciiOut,
+                pivotX = (asciiSummary.bounds.minX + asciiSummary.bounds.maxX) / 2f,
+                pivotY = (asciiSummary.bounds.minY + asciiSummary.bounds.maxY) / 2f,
+                pivotZ = (asciiSummary.bounds.minZ + asciiSummary.bounds.maxZ) / 2f,
+                transform = PartTransform(),
+                dropMinZ = asciiRot.minZ,
+                bedCenterX = 128f,
+                bedCenterY = 128f
+            )
+            assertTrue(StlUtils.inspect(asciiOut).isBinary)
+            assertEquals(128f, (asciiOutBounds.minX + asciiOutBounds.maxX) / 2f, 0.05f)
+            assertEquals(0f, asciiOutBounds.minZ, 0.05f)
         } finally {
             dir.deleteRecursively()
         }
@@ -431,55 +483,6 @@ class ThreeMfAndSlicerTest {
     }
 
     @Test
-    fun postProcessCreator5Gcode_substitutesAllPlaceholders() {
-        val dir = Files.createTempDirectory("forge_gcode_post").toFile()
-        try {
-            val gcode = File(dir, "test.gcode")
-            gcode.writeText(
-                """
-                ;TIME:6666
-                ;Filament used: 0m
-                ;MINX:2.14748e+06
-                ;MAXX:-2.14748e+06
-                ;start_gcode
-                M140 S{material_bed_temperature_layer_0}
-                M104 S{material_print_temperature_layer_0}
-                T{initial_extruder_nr}
-                M109 S{material_print_temperature_layer_0} T{initial_extruder_nr}
-                M109 S{material_print_temperature} T1
-                T1
-                M109 S{material_print_temperature} T1
-                """.trimIndent()
-            )
-            val part0 = MeshPart("1", "A", File(dir, "a.stl"), 10, BoundingBox(0f, 0f, 0f, 10f, 10f, 10f), toolhead = 0)
-            val part1 = MeshPart("2", "B", File(dir, "b.stl"), 10, BoundingBox(0f, 0f, 0f, 10f, 10f, 10f), toolhead = 1)
-            val config = SliceConfig(
-                parts = listOf(part0, part1),
-                toolheadMaterials = mapOf(0 to MaterialPreset.PLA, 1 to MaterialPreset.PETG)
-            )
-            val stats = SliceResult(gcode, 120, 1.5, 25)
-            CuraEngineRunner.postProcessCreator5Gcode(gcode, config, stats)
-            val text = gcode.readText()
-            assertTrue("No unresolved placeholders allowed", !text.contains("{") && !text.contains("}"))
-            assertTrue("Dummy ;TIME:6666 should be stripped", !text.contains(";TIME:6666"))
-            assertTrue("Dummy ;Filament used: 0m should be stripped", !text.contains(";Filament used: 0m"))
-            assertTrue("Dummy ;MINX should be stripped", !text.contains("2.14748e+06"))
-            assertTrue(text.contains("M140 S75"))
-            assertTrue(text.contains("M104 S220"))
-            assertTrue(text.contains("T0"))
-            assertTrue(text.contains("M109 S220 T0"))
-            assertTrue(text.contains("M109 S240 T1"))
-
-            val summedMeters = CuraEngineRunner.parseLogFilamentMeters(
-                ";Filament used: 0.409386m, 0m, 1.02353m, 0.730367m"
-            ) ?: 0.0
-            assertEquals(2.163283, summedMeters, 0.0001)
-        } finally {
-            dir.deleteRecursively()
-        }
-    }
-
-    @Test
     fun import3mf_inheritsParentObjectExtruderAndNameForChildParts() {
         val modelXml = """
             <?xml version="1.0" encoding="UTF-8"?>
@@ -556,8 +559,6 @@ class ThreeMfAndSlicerTest {
 
     @Test
     fun import3mf_decodesSubdividedPaintColorIntoWatertightBaseAndThickenedInlayOnly() {
-        // Tetrahedron (closed watertight mesh) with 1 unpainted tri, 1 "1C" (T3) tri,
-        // 1 "1C00A" (subdivided transition, dominant T3), and 1 "1C0003" (subdivided transition, dominant T0)
         val modelXml = """
             <?xml version="1.0" encoding="UTF-8"?>
             <model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">
@@ -594,7 +595,6 @@ class ThreeMfAndSlicerTest {
         val outDir = Files.createTempDirectory("forge_paint_inlay_test").toFile()
         try {
             val parts = ThreeMfImporter.import3mf(zipBytes.inputStream(), outDir)
-            // Must produce ONLY T0 (full 4-tri watertight base) + T3 (closed thickened inlay), zero phantom T1!
             assertEquals(2, parts.size)
 
             val base = parts[0]
@@ -607,7 +607,6 @@ class ThreeMfAndSlicerTest {
             assertEquals("PaintedMesh (Color 4)", inlay.name)
             assertEquals(3, inlay.toolhead)
             assertEquals(true, inlay.isPaintedInlay)
-            // 2 painted tris -> 2 front + 2 back + 4 boundary edges * 2 wall tris = 12 tris (closed solid!)
             assertEquals(12, inlay.triangleCount)
             assertTrue(StlUtils.inspect(inlay.stlFile).isBinary)
         } finally {
@@ -616,19 +615,10 @@ class ThreeMfAndSlicerTest {
     }
 
     @Test
-    fun postProcessCreator5Gcode_embedsOrcaColorAndConfigMetadata() {
-        val byTool = CuraEngineRunner.parseLogFilamentMetersByTool(
-            ";Filament used: 0.409386m, 0m, 1.02353m, 0.730367m"
-        )!!
-        assertEquals(4, byTool.size)
-        assertEquals(0.409386, byTool[0], 0.00001)
-        assertEquals(0.0, byTool[1], 0.00001)
-        assertEquals(1.02353, byTool[2], 0.00001)
-        assertEquals(0.730367, byTool[3], 0.00001)
-
-        assertEquals("#FF00AA", CuraEngineRunner.normalizeHexColor("ff00aa"))
-        assertEquals("#00FF88", CuraEngineRunner.normalizeHexColor("#00ff88cc"))
-        assertNull(CuraEngineRunner.normalizeHexColor("invalid"))
+    fun postProcessCreator5Gcode_addsHeaderAndConfigBlocksWithColors() {
+        assertEquals("#FF00AA", ForgeSlicerRunner.normalizeHexColor("ff00aa"))
+        assertEquals("#00FF88", ForgeSlicerRunner.normalizeHexColor("#00ff88cc"))
+        assertNull(ForgeSlicerRunner.normalizeHexColor("invalid"))
 
         val dir = Files.createTempDirectory("forge_gcode_colors").toFile()
         try {
@@ -636,9 +626,10 @@ class ThreeMfAndSlicerTest {
             gcode.writeText(
                 """
                 ;start_gcode
-                M140 S{material_bed_temperature_layer_0}
-                T{initial_extruder_nr}
-                ;LAYER:0
+                M140 S75
+                T0
+                ;LAYER_CHANGE
+                ;Z:0.20
                 G1 X10 Y10 E0.5
                 T2
                 G1 X20 Y10 E0.5
@@ -670,6 +661,7 @@ class ThreeMfAndSlicerTest {
                 ),
                 primeTowerEnabled = true
             )
+            val byTool = listOf(0.409386, 0.0, 1.02353, 0.730367)
             val stats = SliceResult(
                 gcodeFile = gcode,
                 estimatedTimeSeconds = 185,
@@ -678,10 +670,12 @@ class ThreeMfAndSlicerTest {
                 filamentUsedMetersByTool = byTool
             )
 
-            CuraEngineRunner.postProcessCreator5Gcode(gcode, config, stats)
+            ForgeSlicerRunner.postProcessCreator5Gcode(gcode, config, stats)
             val text = gcode.readText()
 
-            assertTrue("No unresolved placeholders allowed", !text.contains("{") && !text.contains("}"))
+            assertTrue(text.contains("; estimated printing time (normal mode) = 0d 0h 3m 5s"))
+            assertTrue(text.contains("; HEADER_BLOCK_START"))
+            assertTrue(text.contains("; EXECUTABLE_BLOCK_START"))
             assertTrue(text.contains("; filament_colour: #FF0000;#00FF00;#0000FF;#1B1B1B"))
             assertTrue(text.contains("; filament_type: PLA;PETG;PLA;ABS"))
             assertTrue(text.contains("; filament used [mm] = 409.39, 0.00, 1023.53, 730.37"))

@@ -111,21 +111,21 @@ enum class QualityPreset(
     )
 }
 
-enum class SupportMode(val displayName: String, val curaValue: String) {
-    NONE("Off", "none"),
-    BUILDPLATE("On Buildplate", "buildplate"),
-    EVERYWHERE("Everywhere", "everywhere")
+enum class SupportMode(val displayName: String) {
+    NONE("Off"),
+    BUILDPLATE("On Buildplate"),
+    EVERYWHERE("Everywhere")
 }
 
-enum class SupportStructure(val displayName: String, val curaValue: String) {
-    NORMAL("Normal", "normal"),
-    TREE("Tree", "tree")
+enum class SupportStructure(val displayName: String) {
+    NORMAL("Normal"),
+    TREE("Organic")
 }
 
-enum class AdhesionMode(val displayName: String, val curaValue: String) {
-    NONE("None", "none"),
-    SKIRT("Skirt", "skirt"),
-    BRIM("Brim", "brim")
+enum class AdhesionMode(val displayName: String) {
+    NONE("None"),
+    SKIRT("Skirt"),
+    BRIM("Brim")
 }
 
 data class SliceConfig(

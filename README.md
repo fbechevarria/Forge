@@ -2,7 +2,7 @@
 
 **Forge** is a native Android companion app and on-device multi-toolhead (`T0`–`T3`) mobile slicer built specifically for the **FlashForge Creator 5** (`256 × 256 × 256 mm`, 4 docked toolheads) operating in **LAN-only mode** — no cloud account required.
 
-Browse models on Printables or MakerWorld, inspect and color-assign multi-part `.3mf` / `.stl` models in 3D, slice directly on your phone with bundled native **CuraEngine (`arm64-v8a`)**, preview layers, and send prints straight to your Creator 5 over local Wi-Fi.
+Browse models on Printables or MakerWorld, inspect and color-assign multi-part `.3mf` / `.stl` models in 3D, slice directly on your phone with bundled native **PrusaSlicer (`libslic3r`, `arm64-v8a`)**, preview layers, and send prints straight to your Creator 5 over local Wi-Fi.
 
 ---
 
@@ -21,11 +21,11 @@ Browse models on Printables or MakerWorld, inspect and color-assign multi-part `
 - Automatic download handling for `.3mf`, `.stl`, and `.zip` archives with one-tap handoff straight into the 3D Slicer.
 
 ### On-Device Multi-Toolhead 3D Slicer
-- **Native CuraEngine (`4.13.1`, `arm64-v8a`):** Slices directly on the phone using verified Creator 5 machine and 4-extruder (`T0`–`T3`) profiles — zero cloud servers.
-- **Streaming `.3mf` & `.stl` Importer:** Supports multi-part assemblies, `.3mf` component transforms, and Bambu/Orca/standard color metadata with low memory footprint.
+- **Native PrusaSlicer (`libslic3r` via `com.forge.slicer`, `arm64-v8a`):** Slices directly on the phone using Creator 5 machine and 4-extruder (`T0`–`T3`) profiles — zero cloud servers.
+- **Native `.3mf` & `.stl` Support:** Supports multi-part assemblies, Bambu/Orca painted multicolor `.3mf` segmentation, negative volumes, and standard `.3mf` / `.stl` color metadata.
 - **Interactive OpenGL ES 2.0 3D Build Plate:** Full 360° orbit, 3-point lighting, live toolhead-color rendering matching the Creator 5's loaded spools, and Orient / Scale / Move controls.
 - **3D Sliced Layer Preview:** Inspect toolpaths layer-by-layer with `-1` / `+1` steppers, Z-height readout, glowing active layer highlight, and per-toolhead colors.
-- **Flexible Slicing Options:** Quality presets, infill %, support modes (`Off` / `On Buildplate` / `Everywhere`), build-plate adhesion, Orca/Flash Studio-compatible G-code color metadata, and `Print` or `Save G-code` to phone.
+- **Flexible Slicing Options:** Quality presets, infill %, support modes (`Off` / `On Buildplate` / `Everywhere` with Grid or Organic supports), build-plate adhesion, Orca/Flash Studio-compatible G-code color metadata, and `Print` or `Save G-code` to phone.
 
 ---
 
@@ -33,14 +33,12 @@ Browse models on Printables or MakerWorld, inspect and color-assign multi-part `
 
 ```text
 android/                       # Native Android app (Kotlin, Jetpack Compose, Material 3, OpenGL ES 2.0)
+  app/libs/slicer-release.aar  # Bundled SliceBeam/PrusaSlicer libslic3r Android library (arm64-v8a)
   app/src/main/
     java/com/forge/creator5/
       lan/                     # UDP discovery, HTTP/1.1 :8898 client, Creator 5 data models
-      slicer/                  # Streaming .3mf/.stl importer, CuraEngine runner, G-code preview parser
+      slicer/                  # Streaming .3mf/.stl importer, ForgeSlicer runner, G-code preview parser
       ui/                      # Printer dashboard, MJPEG camera, Model browser, 3D build plate & Slicer UI
-    assets/cura/               # Creator 5 machine & 4-extruder definitions + Cura base definitions
-    jniLibs/arm64-v8a/         # Cross-compiled native libcuraengine.so
-native/curaengine-android/     # Android NDK cross-compilation scripts for CuraEngine
 tools/
   phase0/                      # Python LAN probe CLI, G-code analyzer, and sanitized API schema sample
   build_apk.sh                 # Run unit tests, build debug APK, and deploy via ADB
