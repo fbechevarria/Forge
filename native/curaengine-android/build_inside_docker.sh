@@ -23,14 +23,16 @@ cmake /build/CuraEngine \
   -DANDROID_ABI="${ABI}" \
   -DANDROID_PLATFORM="android-${API_LEVEL}" \
   -DANDROID_STL=c++_static \
+  -DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON \
   -DCMAKE_BUILD_TYPE=Release \
   -DENABLE_ARCUS=OFF \
   -DENABLE_OPENMP=OFF \
+  -DENABLE_MORE_COMPILER_OPTIMIZATION_FLAGS=OFF \
   -DBUILD_TESTS=OFF \
   -DRapidJSON_INCLUDE_DIRS="/build/rapidjson/include" \
-  -DSTB_INCLUDE_DIRS="/build/stb" \
+  -DStb_INCLUDE_DIRS="/build" \
   -DCMAKE_CXX_FLAGS="-O3 -fPIE" \
-  -DCMAKE_EXE_LINKER_FLAGS="-pie"
+  -DCMAKE_EXE_LINKER_FLAGS="-pie -Wl,-z,max-page-size=16384"
 
 ninja CuraEngine
 

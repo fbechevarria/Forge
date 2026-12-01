@@ -1,6 +1,7 @@
 package com.forge.creator5.slicer
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayOutputStream
@@ -611,6 +612,95 @@ class ThreeMfAndSlicerTest {
             assertTrue(StlUtils.inspect(inlay.stlFile).isBinary)
         } finally {
             outDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun postProcessCreator5Gcode_embedsOrcaColorAndConfigMetadata() {
+        val byTool = CuraEngineRunner.parseLogFilamentMetersByTool(
+            ";Filament used: 0.409386m, 0m, 1.02353m, 0.730367m"
+        )!!
+        assertEquals(4, byTool.size)
+        assertEquals(0.409386, byTool[0], 0.00001)
+        assertEquals(0.0, byTool[1], 0.00001)
+        assertEquals(1.02353, byTool[2], 0.00001)
+        assertEquals(0.730367, byTool[3], 0.00001)
+
+        assertEquals("#FF00AA", CuraEngineRunner.normalizeHexColor("ff00aa"))
+        assertEquals("#00FF88", CuraEngineRunner.normalizeHexColor("#00ff88cc"))
+        assertNull(CuraEngineRunner.normalizeHexColor("invalid"))
+
+        val dir = Files.createTempDirectory("forge_gcode_colors").toFile()
+        try {
+            val gcode = File(dir, "multicolor.gcode")
+            gcode.writeText(
+                """
+                ;start_gcode
+                M140 S{material_bed_temperature_layer_0}
+                T{initial_extruder_nr}
+                ;LAYER:0
+                G1 X10 Y10 E0.5
+                T2
+                G1 X20 Y10 E0.5
+                """.trimIndent()
+            )
+            val part0 = MeshPart("1", "PartA", File(dir, "a.stl"), 10, BoundingBox(0f, 0f, 0f, 10f, 10f, 10f), toolhead = 0)
+            val part2 = MeshPart(
+                "2",
+                "PartC",
+                File(dir, "c.stl"),
+                10,
+                BoundingBox(0f, 0f, 0f, 10f, 10f, 10f),
+                toolhead = 2,
+                sourceColorHex = "#0000ff"
+            )
+            val config = SliceConfig(
+                parts = listOf(part0, part2),
+                toolheadMaterials = mapOf(
+                    0 to MaterialPreset.PLA,
+                    1 to MaterialPreset.PETG,
+                    2 to MaterialPreset.PLA,
+                    3 to MaterialPreset.ABS
+                ),
+                toolheadColors = mapOf(
+                    0 to "#FF0000",
+                    1 to "#00FF00",
+                    3 to "#1B1B1B"
+                    // Slot 2 intentionally omitted to verify MeshPart.sourceColorHex fallback
+                ),
+                primeTowerEnabled = true
+            )
+            val stats = SliceResult(
+                gcodeFile = gcode,
+                estimatedTimeSeconds = 185,
+                filamentUsedMeters = byTool.sum(),
+                layerCount = 42,
+                filamentUsedMetersByTool = byTool
+            )
+
+            CuraEngineRunner.postProcessCreator5Gcode(gcode, config, stats)
+            val text = gcode.readText()
+
+            assertTrue("No unresolved placeholders allowed", !text.contains("{") && !text.contains("}"))
+            assertTrue(text.contains("; filament_colour: #FF0000;#00FF00;#0000FF;#1B1B1B"))
+            assertTrue(text.contains("; filament_type: PLA;PETG;PLA;ABS"))
+            assertTrue(text.contains("; filament used [mm] = 409.39, 0.00, 1023.53, 730.37"))
+            assertTrue(text.contains("; filament used [cm3] = "))
+            assertTrue(text.contains("; filament used [g] = "))
+            assertTrue(text.contains("; total filament used [g] = "))
+
+            val execEndIdx = text.indexOf("; EXECUTABLE_BLOCK_END")
+            val cfgStartIdx = text.indexOf("; CONFIG_BLOCK_START")
+            val cfgEndIdx = text.indexOf("; CONFIG_BLOCK_END")
+            assertTrue(execEndIdx >= 0 && cfgStartIdx > execEndIdx && cfgEndIdx > cfgStartIdx)
+            assertTrue(text.contains("; filament_colour = #FF0000;#00FF00;#0000FF;#1B1B1B"))
+            assertTrue(text.contains("; extruder_colour = #FF0000;#00FF00;#0000FF;#1B1B1B"))
+            assertTrue(text.contains("; nozzle_diameter = 0.4,0.4,0.4,0.4"))
+            assertTrue(text.contains("; single_extruder_multi_material = 0"))
+            assertTrue(text.contains("; printable_area = 0x0,256x0,256x256,0x256"))
+            assertTrue(text.contains("; enable_prime_tower = 1"))
+        } finally {
+            dir.deleteRecursively()
         }
     }
 }

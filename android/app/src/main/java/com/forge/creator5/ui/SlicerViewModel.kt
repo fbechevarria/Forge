@@ -48,6 +48,8 @@ data class SlicerUiState(
     val sliceStage: String = "",
     val sliceProgress: Float = 0f,
     val sliceResult: SliceResult? = null,
+    val isSavingGcode: Boolean = false,
+    val saveStatusMessage: String? = null,
     val gcodePreview: GcodePreviewData? = null,
     val viewportMode: ViewportMode = ViewportMode.MODEL_3D,
     val maxVisibleLayer: Int = 0,
@@ -67,13 +69,13 @@ class SlicerViewModel(application: Application) : AndroidViewModel(application) 
 
     private var sliceJob: Job? = null
 
-    fun setQuality(q: QualityPreset) = _uiState.update { it.copy(quality = q, sliceResult = null) }
-    fun setInfill(pct: Int) = _uiState.update { it.copy(infillPercent = pct.coerceIn(0, 100), sliceResult = null) }
-    fun setSupportMode(m: SupportMode) = _uiState.update { it.copy(supportMode = m, sliceResult = null) }
-    fun setSupportStructure(st: SupportStructure) = _uiState.update { it.copy(supportStructure = st, sliceResult = null) }
-    fun setSupportToolhead(t: Int?) = _uiState.update { it.copy(supportToolhead = t, sliceResult = null) }
-    fun setAdhesion(a: AdhesionMode) = _uiState.update { it.copy(adhesion = a, sliceResult = null) }
-    fun setPrimeTowerEnabled(enabled: Boolean) = _uiState.update { it.copy(primeTowerEnabled = enabled, sliceResult = null) }
+    fun setQuality(q: QualityPreset) = _uiState.update { it.copy(quality = q, sliceResult = null, saveStatusMessage = null) }
+    fun setInfill(pct: Int) = _uiState.update { it.copy(infillPercent = pct.coerceIn(0, 100), sliceResult = null, saveStatusMessage = null) }
+    fun setSupportMode(m: SupportMode) = _uiState.update { it.copy(supportMode = m, sliceResult = null, saveStatusMessage = null) }
+    fun setSupportStructure(st: SupportStructure) = _uiState.update { it.copy(supportStructure = st, sliceResult = null, saveStatusMessage = null) }
+    fun setSupportToolhead(t: Int?) = _uiState.update { it.copy(supportToolhead = t, sliceResult = null, saveStatusMessage = null) }
+    fun setAdhesion(a: AdhesionMode) = _uiState.update { it.copy(adhesion = a, sliceResult = null, saveStatusMessage = null) }
+    fun setPrimeTowerEnabled(enabled: Boolean) = _uiState.update { it.copy(primeTowerEnabled = enabled, sliceResult = null, saveStatusMessage = null) }
     fun setViewportMode(mode: ViewportMode) = _uiState.update { it.copy(viewportMode = mode) }
     fun setMaxVisibleLayer(layer: Int) = _uiState.update { it.copy(maxVisibleLayer = layer.coerceAtLeast(0)) }
 
@@ -85,7 +87,8 @@ class SlicerViewModel(application: Application) : AndroidViewModel(application) 
                     rotY = (s.transform.rotY + dy) % 360f,
                     rotZ = (s.transform.rotZ + dz) % 360f
                 ),
-                sliceResult = null
+                sliceResult = null,
+                saveStatusMessage = null
             )
         }
     }
@@ -94,7 +97,8 @@ class SlicerViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { s ->
             s.copy(
                 transform = s.transform.copy(scalePercent = pct.coerceIn(10f, 300f)),
-                sliceResult = null
+                sliceResult = null,
+                saveStatusMessage = null
             )
         }
     }
@@ -103,7 +107,8 @@ class SlicerViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { s ->
             s.copy(
                 transform = s.transform.copy(offsetX = x.coerceIn(-115f, 115f)),
-                sliceResult = null
+                sliceResult = null,
+                saveStatusMessage = null
             )
         }
     }
@@ -112,27 +117,29 @@ class SlicerViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { s ->
             s.copy(
                 transform = s.transform.copy(offsetY = y.coerceIn(-115f, 115f)),
-                sliceResult = null
+                sliceResult = null,
+                saveStatusMessage = null
             )
         }
     }
 
     fun resetTransform() {
-        _uiState.update { it.copy(transform = PartTransform(), sliceResult = null) }
+        _uiState.update { it.copy(transform = PartTransform(), sliceResult = null, saveStatusMessage = null) }
     }
 
     fun assignToolhead(partId: String, toolhead: Int) {
         _uiState.update { state ->
             state.copy(
                 parts = state.parts.map { if (it.id == partId) it.copy(toolhead = toolhead.coerceIn(0, 3)) else it },
-                sliceResult = null
+                sliceResult = null,
+                saveStatusMessage = null
             )
         }
     }
 
     fun removePart(partId: String) {
         _uiState.update { state ->
-            state.copy(parts = state.parts.filterNot { it.id == partId }, sliceResult = null)
+            state.copy(parts = state.parts.filterNot { it.id == partId }, sliceResult = null, saveStatusMessage = null)
         }
     }
 
@@ -142,6 +149,7 @@ class SlicerViewModel(application: Application) : AndroidViewModel(application) 
                 parts = emptyList(),
                 transform = PartTransform(),
                 sliceResult = null,
+                saveStatusMessage = null,
                 gcodePreview = null,
                 viewportMode = ViewportMode.MODEL_3D,
                 maxVisibleLayer = 0,
@@ -161,7 +169,7 @@ class SlicerViewModel(application: Application) : AndroidViewModel(application) 
                 if (part.toolhead in loadedTools) part
                 else part.copy(toolhead = loadedTools[idx % loadedTools.size])
             }
-            if (remapped == state.parts) state else state.copy(parts = remapped, sliceResult = null)
+            if (remapped == state.parts) state else state.copy(parts = remapped, sliceResult = null, saveStatusMessage = null)
         }
     }
 
@@ -170,7 +178,7 @@ class SlicerViewModel(application: Application) : AndroidViewModel(application) 
         val fileName = queryDisplayName(uri) ?: "model.stl"
 
         viewModelScope.launch {
-            _uiState.update { it.copy(isImporting = true, errorMessage = null, sliceResult = null) }
+            _uiState.update { it.copy(isImporting = true, errorMessage = null, sliceResult = null, saveStatusMessage = null) }
             val imported = withContext(Dispatchers.IO) {
                 runCatching {
                     val lower = fileName.lowercase()
@@ -223,6 +231,7 @@ class SlicerViewModel(application: Application) : AndroidViewModel(application) 
                     isImporting = true,
                     errorMessage = null,
                     sliceResult = null,
+                    saveStatusMessage = null,
                     gcodePreview = null,
                     viewportMode = ViewportMode.MODEL_3D
                 )
@@ -322,14 +331,28 @@ class SlicerViewModel(application: Application) : AndroidViewModel(application) 
         }
 
         // Map loaded Creator 5 filaments from matlStationInfo (Slot 1..4 -> T0..T3)
+        val slots = printerDetail?.matlStationInfo?.slotInfos.orEmpty()
         val materials = (0..3).associateWith { idx ->
-            val slot = printerDetail?.matlStationInfo?.slotInfos?.firstOrNull { it.slotId == idx + 1 }
+            val slot = slots.firstOrNull { it.slotId == idx + 1 }
             MaterialPreset.fromName(slot?.materialName)
+        }
+        val colors = (0..3).associateWith { idx ->
+            val printerHex = slots
+                .firstOrNull { it.slotId == idx + 1 && it.hasFilament }
+                ?.materialColor
+                ?.ifBlank { null }
+            val modelHex = s.parts
+                .firstOrNull { it.toolhead == idx && !it.sourceColorHex.isNullOrBlank() }
+                ?.sourceColorHex
+            CuraEngineRunner.normalizeHexColor(printerHex)
+                ?: CuraEngineRunner.normalizeHexColor(modelHex)
+                ?: CuraEngineRunner.DEFAULT_TOOLHEAD_COLORS[idx]
         }
 
         val config = SliceConfig(
             parts = s.parts,
             toolheadMaterials = materials,
+            toolheadColors = colors,
             quality = s.quality,
             infillPercent = s.infillPercent,
             supportMode = s.supportMode,
@@ -353,6 +376,7 @@ class SlicerViewModel(application: Application) : AndroidViewModel(application) 
                     sliceStage = "Applying orientation & scale...",
                     sliceProgress = 0.02f,
                     sliceResult = null,
+                    saveStatusMessage = null,
                     errorMessage = null
                 )
             }
@@ -418,7 +442,7 @@ class SlicerViewModel(application: Application) : AndroidViewModel(application) 
                     it.copy(
                         isSlicing = false,
                         sliceProgress = 1f,
-                        sliceStage = "Ready to send",
+                        sliceStage = "Ready to print or save",
                         sliceResult = sliceRes,
                         gcodePreview = preview,
                         viewportMode = if (preview != null && preview.layers.isNotEmpty()) {
@@ -443,6 +467,43 @@ class SlicerViewModel(application: Application) : AndroidViewModel(application) 
     fun cancelSlice() {
         sliceJob?.cancel()
         _uiState.update { it.copy(isSlicing = false, sliceStage = "Cancelled") }
+    }
+
+    fun saveGcodeToUri(sourceFile: File, destUri: Uri) {
+        val resolver = getApplication<Application>().contentResolver
+        viewModelScope.launch {
+            _uiState.update { it.copy(isSavingGcode = true, saveStatusMessage = null, errorMessage = null) }
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    require(sourceFile.exists()) { "Sliced G-code file is no longer available. Please slice again." }
+                    val outputStream = runCatching { resolver.openOutputStream(destUri, "wt") }.getOrNull()
+                        ?: resolver.openOutputStream(destUri)
+                        ?: error("Unable to open destination file for writing")
+                    outputStream.use { out ->
+                        sourceFile.inputStream().use { input ->
+                            input.copyTo(out, bufferSize = 64 * 1024)
+                        }
+                    }
+                    queryDisplayName(destUri) ?: sourceFile.name
+                }
+            }
+
+            result.onSuccess { savedName ->
+                _uiState.update {
+                    it.copy(
+                        isSavingGcode = false,
+                        saveStatusMessage = "Saved $savedName to phone"
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        isSavingGcode = false,
+                        errorMessage = err.message ?: "Failed to save G-code"
+                    )
+                }
+            }
+        }
     }
 
     private enum class DetectedFileType { THREE_MF, STL, ZIP, UNKNOWN }

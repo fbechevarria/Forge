@@ -22,6 +22,25 @@ class CuraEngineRunner(private val context: Context) {
         private val FILAMENT_RE = Regex("""^;Filament used:\s*([0-9.]+)m""")
         private val LAYER_COUNT_RE = Regex("""^;LAYER_COUNT:(\d+)""")
         private val EXPLICIT_TOOL_RE = Regex("""\bT([0-3])\b""")
+        private val HEX_COLOR_RE = Regex("^[0-9A-Fa-f]{6}([0-9A-Fa-f]{2})?$")
+
+        val DEFAULT_TOOLHEAD_COLORS = listOf("#FFFFFF", "#38BDF8", "#FF6B35", "#1B1B1B")
+
+        fun normalizeHexColor(raw: String?): String? {
+            if (raw.isNullOrBlank()) return null
+            val clean = raw.trim().removePrefix("#")
+            if (!HEX_COLOR_RE.matches(clean)) return null
+            return "#${clean.substring(0, 6).uppercase()}"
+        }
+
+        fun resolveToolheadColors(config: SliceConfig): List<String> =
+            (0..3).map { t ->
+                normalizeHexColor(config.toolheadColors[t])
+                    ?: normalizeHexColor(
+                        config.parts.firstOrNull { it.toolhead == t && !it.sourceColorHex.isNullOrBlank() }?.sourceColorHex
+                    )
+                    ?: DEFAULT_TOOLHEAD_COLORS[t]
+            }
 
         /**
          * Canonical starting toolhead shared between CuraEngine CLI (`adhesion_extruder_nr`),
@@ -31,12 +50,20 @@ class CuraEngineRunner(private val context: Context) {
         fun primaryToolhead(config: SliceConfig): Int =
             config.parts.minOfOrNull { it.toolhead.coerceIn(0, 3) } ?: 0
 
-        /** Sums per-extruder meter values from CuraEngine's `;Filament used: 0.41m, 0m, 1.02m` log line. */
-        fun parseLogFilamentMeters(line: String): Double? {
+        /** Parses per-extruder meter values from CuraEngine's `;Filament used: 0.41m, 0m, 1.02m` log line. */
+        fun parseLogFilamentMetersByTool(line: String): List<Double>? {
             val payload = LOG_FILAMENT_RE.find(line)?.groupValues?.get(1) ?: return null
-            val sum = METERS_RE.findAll(payload).sumOf { it.groupValues[1].toDoubleOrNull() ?: 0.0 }
-            return sum.takeIf { it > 0.0 }
+            val parsed = METERS_RE.findAll(payload)
+                .map { it.groupValues[1].toDoubleOrNull() ?: 0.0 }
+                .take(4)
+                .toList()
+            if (parsed.isEmpty() || parsed.sum() <= 0.0) return null
+            return List(4) { idx -> parsed.getOrElse(idx) { 0.0 } }
         }
+
+        /** Sums per-extruder meter values from CuraEngine's `;Filament used: 0.41m, 0m, 1.02m` log line. */
+        fun parseLogFilamentMeters(line: String): Double? =
+            parseLogFilamentMetersByTool(line)?.sum()?.takeIf { it > 0.0 }
 
         /**
          * Pure helper (unit-testable on JVM) that builds the exact CuraEngine CLI arguments
@@ -274,17 +301,46 @@ class CuraEngineRunner(private val context: Context) {
 
         /**
          * Post-processes CuraEngine CLI output for the FlashForge Creator 5:
-         * 1. Prepends Flash Studio Desktop HEADER_BLOCK / EXECUTABLE_BLOCK markers.
+         * 1. Prepends Flash Studio / OrcaSlicer-compatible HEADER_BLOCK (with filament colors,
+         *    types, and per-extruder usage) and EXECUTABLE_BLOCK markers.
          * 2. Substitutes all Cura-style `{placeholder}` tokens (e.g. `{material_bed_temperature_layer_0}`,
          *    `{material_print_temperature_layer_0}`, `{initial_extruder_nr}`, `{material_print_temperature}`)
          *    that CuraEngine CLI leaves literal (unlike desktop Cura's Python frontend), which otherwise
          *    freeze the Creator 5's Klipper firmware immediately on print start!
+         * 3. Appends an OrcaSlicer-compatible `; CONFIG_BLOCK_START` / `; CONFIG_BLOCK_END` footer
+         *    with `filament_colour`, `extruder_colour`, `filament_type`, and machine/print metadata
+         *    so external G-code viewers render multi-color toolpaths accurately.
          */
         fun postProcessCreator5Gcode(gcodeFile: File, config: SliceConfig, stats: SliceResult) {
             val activeMaterials = config.parts.map { config.toolheadMaterials[it.toolhead] ?: MaterialPreset.PLA }
             val bedTemp = activeMaterials.maxOfOrNull { it.bedTemp } ?: 60
             val initialTool = primaryToolhead(config)
             val initialNozzleTemp = (config.toolheadMaterials[initialTool] ?: MaterialPreset.PLA).nozzleTemp
+            val supportTool = (config.supportToolhead ?: initialTool).coerceIn(0, 3)
+            val usedToolheads = buildSet {
+                config.parts.forEach { add(it.toolhead.coerceIn(0, 3)) }
+                if (config.supportMode != SupportMode.NONE) add(supportTool)
+            }
+            val enablePrimeTower = config.primeTowerEnabled && usedToolheads.size > 1
+
+            val colors = resolveToolheadColors(config)
+            val materials = (0..3).map { config.toolheadMaterials[it] ?: MaterialPreset.PLA }
+            val filamentColorsStr = colors.joinToString(";")
+            val filamentTypesStr = materials.joinToString(";") { it.displayName }
+
+            val metersByTool = if (stats.filamentUsedMetersByTool.isNotEmpty()) {
+                List(4) { idx -> stats.filamentUsedMetersByTool.getOrElse(idx) { 0.0 } }
+            } else if (stats.filamentUsedMeters > 0.0) {
+                List(4) { idx -> if (idx == initialTool) stats.filamentUsedMeters else 0.0 }
+            } else {
+                List(4) { 0.0 }
+            }
+            val mmByTool = metersByTool.map { it * 1000.0 }
+            val crossSectionMm2 = Math.PI * 0.875 * 0.875
+            val cm3ByTool = mmByTool.map { it * crossSectionMm2 / 1000.0 }
+            val gramsByTool = cm3ByTool.mapIndexed { idx, cm3 -> cm3 * materials[idx].densityGPerCm3 }
+            val totalGrams = gramsByTool.sum()
+            val totalMeters = if (stats.filamentUsedMeters > 0.0) stats.filamentUsedMeters else metersByTool.sum()
 
             val h = stats.estimatedTimeSeconds / 3600
             val m = (stats.estimatedTimeSeconds % 3600) / 60
@@ -295,11 +351,43 @@ class CuraEngineRunner(private val context: Context) {
                 append("; generated by Forge Mobile Slicer\n")
                 append("; total layer number: ${stats.layerCount}\n")
                 append("; filament_diameter: 1.75,1.75,1.75,1.75\n")
-                if (stats.filamentUsedMeters > 0.0) {
-                    append("; filament used [m] = ${"%.3f".format(java.util.Locale.US, stats.filamentUsedMeters)}\n")
+                append("; filament_colour: $filamentColorsStr\n")
+                append("; filament_type: $filamentTypesStr\n")
+                if (totalMeters > 0.0) {
+                    append("; filament used [mm] = ${mmByTool.joinToString(", ") { "%.2f".format(java.util.Locale.US, it) }}\n")
+                    append("; filament used [m] = ${"%.3f".format(java.util.Locale.US, totalMeters)}\n")
+                    append("; filament used [cm3] = ${cm3ByTool.joinToString(", ") { "%.2f".format(java.util.Locale.US, it) }}\n")
+                    append("; filament used [g] = ${gramsByTool.joinToString(", ") { "%.2f".format(java.util.Locale.US, it) }}\n")
+                    append("; total filament used [g] = ${"%.2f".format(java.util.Locale.US, totalGrams)}\n")
                 }
                 append("; HEADER_BLOCK_END\n")
                 append("; EXECUTABLE_BLOCK_START\n")
+            }
+
+            val configBlock = buildString {
+                append("\n; CONFIG_BLOCK_START\n")
+                append("; filament_colour = $filamentColorsStr\n")
+                append("; extruder_colour = $filamentColorsStr\n")
+                append("; filament_type = $filamentTypesStr\n")
+                append("; filament_diameter = 1.75,1.75,1.75,1.75\n")
+                append("; filament_density = ${materials.joinToString(",") { "%.2f".format(java.util.Locale.US, it.densityGPerCm3) }}\n")
+                append("; nozzle_diameter = 0.4,0.4,0.4,0.4\n")
+                append("; nozzle_temperature = ${materials.joinToString(",") { it.nozzleTemp.toString() }}\n")
+                append("; nozzle_temperature_initial_layer = ${materials.joinToString(",") { it.nozzleTemp.toString() }}\n")
+                append("; hot_plate_temp = ${List(4) { bedTemp }.joinToString(",")}\n")
+                append("; hot_plate_temp_initial_layer = ${List(4) { bedTemp }.joinToString(",")}\n")
+                append("; bed_temperature = ${List(4) { bedTemp }.joinToString(",")}\n")
+                append("; first_layer_bed_temperature = ${List(4) { bedTemp }.joinToString(",")}\n")
+                append("; layer_height = ${config.quality.layerHeight}\n")
+                append("; initial_layer_print_height = 0.2\n")
+                append("; printable_area = 0x0,256x0,256x256,0x256\n")
+                append("; printable_height = 256\n")
+                append("; printer_model = FlashForge Creator 5\n")
+                append("; gcode_flavor = klipper\n")
+                append("; use_relative_e_distances = 1\n")
+                append("; single_extruder_multi_material = 0\n")
+                append("; enable_prime_tower = ${if (enablePrimeTower) 1 else 0}\n")
+                append("; CONFIG_BLOCK_END\n")
             }
 
             val tmpFile = File(gcodeFile.parentFile, "${gcodeFile.name}.tmp")
@@ -360,6 +448,7 @@ class CuraEngineRunner(private val context: Context) {
                     }
                 }
                 out.write("; EXECUTABLE_BLOCK_END\n")
+                out.write(configBlock)
             }
             if (tmpFile.exists() && tmpFile.length() > 0) {
                 gcodeFile.delete()
@@ -406,6 +495,7 @@ class CuraEngineRunner(private val context: Context) {
 
             var logTimeSec = 0
             var logFilamentMeters = 0.0
+            var logFilamentByTool: List<Double> = emptyList()
             try {
                 process.inputStream.bufferedReader().useLines { lines ->
                     for (line in lines) {
@@ -418,8 +508,9 @@ class CuraEngineRunner(private val context: Context) {
                         LOG_TIME_RE.find(line)?.groupValues?.get(1)?.toIntOrNull()?.let { sec ->
                             if (sec > 0) logTimeSec = sec
                         }
-                        parseLogFilamentMeters(line)?.let { meters ->
-                            logFilamentMeters = meters
+                        parseLogFilamentMetersByTool(line)?.let { byTool ->
+                            logFilamentByTool = byTool
+                            logFilamentMeters = byTool.sum()
                         }
                     }
                 }
@@ -434,7 +525,7 @@ class CuraEngineRunner(private val context: Context) {
             }
 
             onProgress(SliceProgress("Formatting Creator 5 G-code...", 0.98f))
-            val stats = parseGcodeStats(outputGcode, logTimeSec, logFilamentMeters)
+            val stats = parseGcodeStats(outputGcode, logTimeSec, logFilamentMeters, logFilamentByTool)
             postProcessCreator5Gcode(outputGcode, config, stats)
             onProgress(SliceProgress("Done", 1.0f))
             stats
@@ -444,7 +535,8 @@ class CuraEngineRunner(private val context: Context) {
     private fun parseGcodeStats(
         gcodeFile: File,
         logTimeSec: Int = 0,
-        logFilamentMeters: Double = 0.0
+        logFilamentMeters: Double = 0.0,
+        logFilamentByTool: List<Double> = emptyList()
     ): SliceResult {
         var headerTimeSec = 0
         var headerFilamentMeters = 0.0
@@ -466,7 +558,8 @@ class CuraEngineRunner(private val context: Context) {
             gcodeFile = gcodeFile,
             estimatedTimeSeconds = if (logTimeSec > 0) logTimeSec else headerTimeSec,
             filamentUsedMeters = if (logFilamentMeters > 0.0) logFilamentMeters else headerFilamentMeters,
-            layerCount = layers
+            layerCount = layers,
+            filamentUsedMetersByTool = logFilamentByTool
         )
     }
 }

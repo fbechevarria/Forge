@@ -21,9 +21,10 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Layers
+import androidx.compose.material.icons.filled.Print
+import androidx.compose.material.icons.filled.Save
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -80,7 +81,8 @@ fun SlicerScreen(
     onResetTransform: () -> Unit,
     onSlice: () -> Unit,
     onCancelSlice: () -> Unit,
-    onSendGcodeToPrinter: (File, Boolean) -> Unit
+    onPrintGcode: (File) -> Unit,
+    onSaveGcodeToPhone: (File) -> Unit
 ) {
     val slots = printerDetail?.matlStationInfo?.slotInfos.orEmpty()
     val loadedToolheads: Set<Int> = if (slots.isEmpty()) {
@@ -275,19 +277,41 @@ fun SlicerScreen(
                             style = MaterialTheme.typography.bodySmall,
                             color = Color(0xFF6EE7B7)
                         )
-                        Button(
-                            onClick = { onSendGcodeToPrinter(res.gcodeFile, true) },
-                            modifier = Modifier.fillMaxWidth()
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            Icon(Icons.Default.CloudUpload, contentDescription = null)
-                            Spacer(Modifier.width(8.dp))
-                            Text("Send & Print Now on Creator 5")
+                            Button(
+                                onClick = { onPrintGcode(res.gcodeFile) },
+                                enabled = !state.isSavingGcode,
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(Icons.Default.Print, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Print", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                            OutlinedButton(
+                                onClick = { onSaveGcodeToPhone(res.gcodeFile) },
+                                enabled = !state.isSavingGcode,
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(Icons.Default.Save, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    if (state.isSavingGcode) "Saving..." else "Save G-code",
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                         }
-                        OutlinedButton(
-                            onClick = { onSendGcodeToPrinter(res.gcodeFile, false) },
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Text("Upload Only (Save to Printer)")
+                        state.saveStatusMessage?.let { msg ->
+                            Text(
+                                text = msg,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Color(0xFF6EE7B7)
+                            )
                         }
                     }
                 }

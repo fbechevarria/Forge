@@ -25,7 +25,7 @@ Browse models on Printables or MakerWorld, inspect and color-assign multi-part `
 - **Streaming `.3mf` & `.stl` Importer:** Supports multi-part assemblies, `.3mf` component transforms, and Bambu/Orca/standard color metadata with low memory footprint.
 - **Interactive OpenGL ES 2.0 3D Build Plate:** Full 360° orbit, 3-point lighting, live toolhead-color rendering matching the Creator 5's loaded spools, and Orient / Scale / Move controls.
 - **3D Sliced Layer Preview:** Inspect toolpaths layer-by-layer with `-1` / `+1` steppers, Z-height readout, glowing active layer highlight, and per-toolhead colors.
-- **Flexible Slicing Options:** Quality presets, infill %, support modes (`Off` / `On Buildplate` / `Everywhere`), build-plate adhesion, and `Send & Print Now` or `Upload Only`.
+- **Flexible Slicing Options:** Quality presets, infill %, support modes (`Off` / `On Buildplate` / `Everywhere`), build-plate adhesion, Orca/Flash Studio-compatible G-code color metadata, and `Print` or `Save G-code` to phone.
 
 ---
 

@@ -45,12 +45,13 @@ enum class MaterialPreset(
     val nozzleTemp: Int,
     val bedTemp: Int,
     val standbyTemp: Int,
-    val fanSpeed: Int
+    val fanSpeed: Int,
+    val densityGPerCm3: Double
 ) {
-    PLA("PLA", nozzleTemp = 220, bedTemp = 60, standbyTemp = 175, fanSpeed = 100),
-    PETG("PETG", nozzleTemp = 240, bedTemp = 75, standbyTemp = 180, fanSpeed = 50),
-    TPU("TPU", nozzleTemp = 225, bedTemp = 50, standbyTemp = 170, fanSpeed = 60),
-    ABS("ABS", nozzleTemp = 255, bedTemp = 100, standbyTemp = 185, fanSpeed = 20);
+    PLA("PLA", nozzleTemp = 220, bedTemp = 60, standbyTemp = 175, fanSpeed = 100, densityGPerCm3 = 1.24),
+    PETG("PETG", nozzleTemp = 240, bedTemp = 75, standbyTemp = 180, fanSpeed = 50, densityGPerCm3 = 1.27),
+    TPU("TPU", nozzleTemp = 225, bedTemp = 50, standbyTemp = 170, fanSpeed = 60, densityGPerCm3 = 1.21),
+    ABS("ABS", nozzleTemp = 255, bedTemp = 100, standbyTemp = 185, fanSpeed = 20, densityGPerCm3 = 1.04);
 
     companion object {
         fun fromName(name: String?): MaterialPreset {
@@ -135,6 +136,12 @@ data class SliceConfig(
         2 to MaterialPreset.PLA,
         3 to MaterialPreset.PLA
     ),
+    val toolheadColors: Map<Int, String> = mapOf(
+        0 to "#FFFFFF",
+        1 to "#38BDF8",
+        2 to "#FF6B35",
+        3 to "#1B1B1B"
+    ),
     val quality: QualityPreset = QualityPreset.STANDARD,
     val infillPercent: Int = 15,
     val supportMode: SupportMode = SupportMode.NONE,
@@ -154,6 +161,7 @@ data class SliceResult(
     val gcodeFile: File,
     val estimatedTimeSeconds: Int,
     val filamentUsedMeters: Double,
-    val layerCount: Int
+    val layerCount: Int,
+    val filamentUsedMetersByTool: List<Double> = emptyList()
 )
 

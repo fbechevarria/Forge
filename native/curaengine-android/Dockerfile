@@ -3,7 +3,7 @@
 FROM ubuntu:24.04
 
 ENV DEBIAN_FRONTEND=noninteractive
-ENV NDK_VERSION=r26d
+ENV NDK_VERSION=r28c
 ENV ANDROID_NDK_HOME=/opt/android-ndk-${NDK_VERSION}
 
 RUN apt-get update && apt-get install -y --no-install-recommends \

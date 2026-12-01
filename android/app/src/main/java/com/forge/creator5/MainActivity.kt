@@ -35,6 +35,7 @@ import com.forge.creator5.ui.PrinterDashboardScreen
 import com.forge.creator5.ui.PrinterViewModel
 import com.forge.creator5.ui.SlicerScreen
 import com.forge.creator5.ui.SlicerViewModel
+import java.io.File
 
 class MainActivity : ComponentActivity() {
 
@@ -46,6 +47,18 @@ class MainActivity : ComponentActivity() {
     ) { uri ->
         if (uri != null) {
             printerViewModel.uploadFileUri(uri)
+        }
+    }
+
+    private var pendingGcodeFileToSave: File? = null
+
+    private val saveGcodeLauncher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("application/octet-stream")
+    ) { uri ->
+        val source = pendingGcodeFileToSave ?: slicerViewModel.uiState.value.sliceResult?.gcodeFile
+        pendingGcodeFileToSave = null
+        if (uri != null && source != null) {
+            slicerViewModel.saveGcodeToUri(source, uri)
         }
     }
 
@@ -163,7 +176,7 @@ class MainActivity : ComponentActivity() {
                                     onResetTransform = slicerViewModel::resetTransform,
                                     onSlice = { slicerViewModel.startSlice(printerState.detail) },
                                     onCancelSlice = slicerViewModel::cancelSlice,
-                                    onSendGcodeToPrinter = { file, printNow ->
+                                    onPrintGcode = { file ->
                                         val usedTools = slicerState.parts.map { it.toolhead }.distinct().sorted()
                                         val slots = printerState.detail?.matlStationInfo?.slotInfos.orEmpty()
                                         val mappings = usedTools.map { t ->
@@ -185,8 +198,12 @@ class MainActivity : ComponentActivity() {
                                             uri = Uri.fromFile(file),
                                             materialMappings = mappings,
                                             gcodeToolCnt = maxOf(1, usedTools.size),
-                                            printNowOverride = printNow
+                                            printNowOverride = true
                                         )
+                                    },
+                                    onSaveGcodeToPhone = { file ->
+                                        pendingGcodeFileToSave = file
+                                        saveGcodeLauncher.launch(file.name)
                                     }
                                 )
                             }
