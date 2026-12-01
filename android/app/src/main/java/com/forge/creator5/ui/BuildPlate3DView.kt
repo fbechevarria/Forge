@@ -47,6 +47,8 @@ fun BuildPlate3DView(
     mode: ViewportMode,
     gcodePreview: GcodePreviewData?,
     maxVisibleLayer: Int,
+    bedWidthMm: Float = 256f,
+    bedDepthMm: Float = 256f,
     modifier: Modifier = Modifier
 ) {
     AndroidView(
@@ -61,7 +63,9 @@ fun BuildPlate3DView(
                 transform = transform,
                 mode = mode,
                 gcodePreview = gcodePreview,
-                maxVisibleLayer = maxVisibleLayer
+                maxVisibleLayer = maxVisibleLayer,
+                bedWidthMm = bedWidthMm,
+                bedDepthMm = bedDepthMm
             )
         }
     )
@@ -107,10 +111,21 @@ private class ForgeGLSurfaceView(context: Context) : GLSurfaceView(context) {
         transform: PartTransform,
         mode: ViewportMode,
         gcodePreview: GcodePreviewData?,
-        maxVisibleLayer: Int
+        maxVisibleLayer: Int,
+        bedWidthMm: Float,
+        bedDepthMm: Float
     ) {
         queueEvent {
-            renderer.setScene(parts, slotColors, transform, mode, gcodePreview, maxVisibleLayer)
+            renderer.setScene(
+                parts = parts,
+                colors = slotColors,
+                newTransform = transform,
+                newMode = mode,
+                gcodePreview = gcodePreview,
+                visibleLayer = maxVisibleLayer,
+                newBedWidth = bedWidthMm,
+                newBedDepth = bedDepthMm
+            )
         }
         requestRender()
     }
@@ -141,8 +156,9 @@ private class ForgeGLSurfaceView(context: Context) : GLSurfaceView(context) {
 
 private class BuildPlateRenderer : GLSurfaceView.Renderer {
 
-    private val bedSize = 256f
-    private val halfBed = bedSize / 2f
+    @Volatile private var bedWidth = 256f
+    @Volatile private var bedDepth = 256f
+    @Volatile private var gridDirty = true
 
     @Volatile private var azimuthDeg = 35f
     @Volatile private var elevationDeg = 32f
@@ -203,8 +219,17 @@ private class BuildPlateRenderer : GLSurfaceView.Renderer {
         newTransform: PartTransform,
         newMode: ViewportMode,
         gcodePreview: GcodePreviewData?,
-        visibleLayer: Int
+        visibleLayer: Int,
+        newBedWidth: Float,
+        newBedDepth: Float
     ) {
+        val clampedW = newBedWidth.coerceAtLeast(20f)
+        val clampedD = newBedDepth.coerceAtLeast(20f)
+        if (kotlin.math.abs(clampedW - bedWidth) > 0.1f || kotlin.math.abs(clampedD - bedDepth) > 0.1f) {
+            bedWidth = clampedW
+            bedDepth = clampedD
+            gridDirty = true
+        }
         mode = newMode
         transform = newTransform
         maxVisibleLayer = visibleLayer
@@ -274,25 +299,32 @@ private class BuildPlateRenderer : GLSurfaceView.Renderer {
     override fun onDrawFrame(gl: GL10?) {
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT or GLES20.GL_DEPTH_BUFFER_BIT)
 
+        if (gridDirty) {
+            buildGridGeometry()
+            gridDirty = false
+        }
+        val halfBedX = bedWidth / 2f
+        val halfBedY = bedDepth / 2f
+
         val azRad = Math.toRadians(azimuthDeg.toDouble())
         val elRad = Math.toRadians(elevationDeg.toDouble())
         val cosEl = cos(elRad).toFloat()
         val sinEl = sin(elRad).toFloat()
         // Flip camera up-vector smoothly when orbiting upside-down past +/-90° for seamless 360° rotation
         val upZ = if (cosEl >= 0f) 1f else -1f
-        val camX = halfBed + (distance * cosEl * sin(azRad).toFloat())
-        val camY = halfBed - (distance * cosEl * cos(azRad).toFloat())
+        val camX = halfBedX + (distance * cosEl * sin(azRad).toFloat())
+        val camY = halfBedY - (distance * cosEl * cos(azRad).toFloat())
         val camZ = targetZ + (distance * sinEl)
 
         Matrix.setLookAtM(
             viewMatrix, 0,
             camX, camY, camZ,
-            halfBed, halfBed, targetZ,
+            halfBedX, halfBedY, targetZ,
             0f, 0f, upZ
         )
         Matrix.multiplyMM(mvpMatrix, 0, projMatrix, 0, viewMatrix, 0)
 
-        // 1. Draw 256x256 Creator 5 build plate grid
+        // 1. Draw build plate grid
         GLES20.glLineWidth(1.5f)
         drawLines(gridBuffer, gridVertexCount, floatArrayOf(0.22f, 0.26f, 0.34f, 1f))
 
@@ -336,7 +368,7 @@ private class BuildPlateRenderer : GLSurfaceView.Renderer {
                 Matrix.rotateM(rotationMatrix, 0, transform.rotX, 1f, 0f, 0f)
 
                 Matrix.setIdentityM(modelMatrix, 0)
-                Matrix.translateM(modelMatrix, 0, halfBed + transform.offsetX, halfBed + transform.offsetY, dropZ)
+                Matrix.translateM(modelMatrix, 0, halfBedX + transform.offsetX, halfBedY + transform.offsetY, dropZ)
                 Matrix.rotateM(modelMatrix, 0, transform.rotZ, 0f, 0f, 1f)
                 Matrix.rotateM(modelMatrix, 0, transform.rotY, 0f, 1f, 0f)
                 Matrix.rotateM(modelMatrix, 0, transform.rotX, 1f, 0f, 0f)
@@ -398,13 +430,23 @@ private class BuildPlateRenderer : GLSurfaceView.Renderer {
 
     private fun buildGridGeometry() {
         val step = 16f
+        val w = bedWidth
+        val d = bedDepth
         val lines = mutableListOf<Float>()
-        var v = 0f
-        while (v <= bedSize + 0.01f) {
-            lines += listOf(0f, v, 0f, bedSize, v, 0f)
-            lines += listOf(v, 0f, 0f, v, bedSize, 0f)
-            v += step
+        var x = 0f
+        while (x < w - 0.01f) {
+            lines += listOf(x, 0f, 0f, x, d, 0f)
+            x += step
         }
+        lines += listOf(w, 0f, 0f, w, d, 0f)
+
+        var y = 0f
+        while (y < d - 0.01f) {
+            lines += listOf(0f, y, 0f, w, y, 0f)
+            y += step
+        }
+        lines += listOf(0f, d, 0f, w, d, 0f)
+
         gridVertexCount = lines.size / 3
         gridBuffer = toFloatBuffer(lines.toFloatArray())
     }

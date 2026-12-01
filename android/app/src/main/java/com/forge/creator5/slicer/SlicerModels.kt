@@ -1,5 +1,6 @@
 package com.forge.creator5.slicer
 
+import kotlinx.serialization.Serializable
 import java.io.File
 
 data class BoundingBox(
@@ -46,82 +47,108 @@ enum class MaterialPreset(
     val bedTemp: Int,
     val standbyTemp: Int,
     val fanSpeed: Int,
-    val densityGPerCm3: Double
+    val densityGPerCm3: Double,
+    val chamberTemp: Int = 0,
+    val useFilterFan: Boolean = false,
+    val firstLayerNozzleTemp: Int = nozzleTemp,
+    val maxVolumetricSpeed: Double = 18.0
 ) {
-    PLA("PLA", nozzleTemp = 220, bedTemp = 60, standbyTemp = 175, fanSpeed = 100, densityGPerCm3 = 1.24),
-    PETG("PETG", nozzleTemp = 240, bedTemp = 75, standbyTemp = 180, fanSpeed = 50, densityGPerCm3 = 1.27),
-    TPU("TPU", nozzleTemp = 225, bedTemp = 50, standbyTemp = 170, fanSpeed = 60, densityGPerCm3 = 1.21),
-    ABS("ABS", nozzleTemp = 255, bedTemp = 100, standbyTemp = 185, fanSpeed = 20, densityGPerCm3 = 1.04);
+    PLA(
+        "PLA",
+        nozzleTemp = 210,
+        firstLayerNozzleTemp = 220,
+        bedTemp = 65,
+        standbyTemp = 130,
+        fanSpeed = 70,
+        densityGPerCm3 = 1.24,
+        maxVolumetricSpeed = 18.0
+    ),
+    PETG(
+        "PETG",
+        nozzleTemp = 240,
+        firstLayerNozzleTemp = 245,
+        bedTemp = 75,
+        standbyTemp = 150,
+        fanSpeed = 50,
+        densityGPerCm3 = 1.27,
+        maxVolumetricSpeed = 12.0
+    ),
+    TPU(
+        "TPU",
+        nozzleTemp = 225,
+        firstLayerNozzleTemp = 225,
+        bedTemp = 50,
+        standbyTemp = 140,
+        fanSpeed = 60,
+        densityGPerCm3 = 1.21,
+        maxVolumetricSpeed = 6.0
+    ),
+    ABS(
+        "ABS",
+        nozzleTemp = 255,
+        firstLayerNozzleTemp = 260,
+        bedTemp = 100,
+        standbyTemp = 160,
+        fanSpeed = 20,
+        densityGPerCm3 = 1.04,
+        chamberTemp = 55,
+        useFilterFan = true,
+        maxVolumetricSpeed = 16.0
+    ),
+    ASA(
+        "ASA",
+        nozzleTemp = 260,
+        firstLayerNozzleTemp = 265,
+        bedTemp = 100,
+        standbyTemp = 160,
+        fanSpeed = 25,
+        densityGPerCm3 = 1.07,
+        chamberTemp = 55,
+        useFilterFan = true,
+        maxVolumetricSpeed = 16.0
+    ),
+    PA_CF(
+        "PA-CF",
+        nozzleTemp = 285,
+        firstLayerNozzleTemp = 290,
+        bedTemp = 100,
+        standbyTemp = 170,
+        fanSpeed = 20,
+        densityGPerCm3 = 1.18,
+        chamberTemp = 60,
+        useFilterFan = true,
+        maxVolumetricSpeed = 12.0
+    );
 
     companion object {
         fun fromName(name: String?): MaterialPreset {
             val upper = name?.uppercase().orEmpty()
-            return entries.firstOrNull { upper.contains(it.name) } ?: PLA
+            return when {
+                upper.contains("PA-CF") || upper.contains("PA_CF") || upper.contains("PA12") || upper.contains("NYLON") -> PA_CF
+                upper.contains("ASA") -> ASA
+                upper.contains("ABS") -> ABS
+                upper.contains("PETG") -> PETG
+                upper.contains("TPU") -> TPU
+                else -> PLA
+            }
         }
     }
 }
 
-enum class QualityPreset(
-    val displayName: String,
-    val layerHeight: Double,
-    val wallLineCount: Int,
-    val printSpeed: Int,
-    val outerWallSpeed: Int,
-    val innerWallSpeed: Int,
-    val infillSpeed: Int,
-    val topBottomSpeed: Int,
-    val firstLayerSpeed: Int,
-    val travelSpeed: Int
-) {
-    DRAFT(
-        "Draft (0.28mm)",
-        layerHeight = 0.28,
-        wallLineCount = 2,
-        printSpeed = 180,
-        outerWallSpeed = 100,
-        innerWallSpeed = 150,
-        infillSpeed = 180,
-        topBottomSpeed = 100,
-        firstLayerSpeed = 40,
-        travelSpeed = 280
-    ),
-    STANDARD(
-        "Standard (0.20mm)",
-        layerHeight = 0.20,
-        wallLineCount = 3,
-        printSpeed = 150,
-        outerWallSpeed = 80,
-        innerWallSpeed = 120,
-        infillSpeed = 150,
-        topBottomSpeed = 80,
-        firstLayerSpeed = 35,
-        travelSpeed = 250
-    ),
-    FINE(
-        "Fine (0.12mm)",
-        layerHeight = 0.12,
-        wallLineCount = 3,
-        printSpeed = 110,
-        outerWallSpeed = 60,
-        innerWallSpeed = 90,
-        infillSpeed = 110,
-        topBottomSpeed = 60,
-        firstLayerSpeed = 30,
-        travelSpeed = 220
-    )
-}
-
+@Serializable
 enum class SupportMode(val displayName: String) {
     NONE("Off"),
     BUILDPLATE("On Buildplate"),
     EVERYWHERE("Everywhere")
 }
 
+@Serializable
 enum class SupportStructure(val displayName: String) {
     NORMAL("Normal"),
     TREE("Organic")
 }
 
+@Serializable
 enum class AdhesionMode(val displayName: String) {
     NONE("None"),
     SKIRT("Skirt"),
@@ -130,6 +157,8 @@ enum class AdhesionMode(val displayName: String) {
 
 data class SliceConfig(
     val parts: List<MeshPart>,
+    val machineProfile: MachineProfile = BuiltInProfiles.CREATOR_5,
+    val printProfile: PrintProfile = BuiltInProfiles.STANDARD,
     val toolheadMaterials: Map<Int, MaterialPreset> = mapOf(
         0 to MaterialPreset.PLA,
         1 to MaterialPreset.PLA,
@@ -142,13 +171,7 @@ data class SliceConfig(
         2 to "#FF6B35",
         3 to "#1B1B1B"
     ),
-    val quality: QualityPreset = QualityPreset.STANDARD,
-    val infillPercent: Int = 15,
-    val supportMode: SupportMode = SupportMode.NONE,
-    val supportStructure: SupportStructure = SupportStructure.NORMAL,
-    val supportToolhead: Int? = null, // null = same as main model; 0..3 = dedicated support toolhead
-    val adhesion: AdhesionMode = AdhesionMode.SKIRT,
-    val primeTowerEnabled: Boolean = true,
+    val supportToolhead: Int? = null, // null = same as main model; 0..(N-1) = dedicated support toolhead
     val centerOnBed: Boolean = true
 )
 

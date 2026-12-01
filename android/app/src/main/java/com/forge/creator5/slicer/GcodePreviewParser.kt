@@ -91,7 +91,7 @@ object GcodePreviewParser {
                     line == "M83" -> relativeExtrusion = true
                     line.startsWith("T") && line.length >= 2 && line[1].isDigit() -> {
                         val t = line.substring(1).takeWhile { it.isDigit() }.toIntOrNull()
-                        if (t != null && t in 0..3) currentTool = t
+                        if (t != null && t >= 0) currentTool = t
                     }
                     line.startsWith("G92") -> {
                         parseAxis(line, 'E')?.let { curE = it }
@@ -127,7 +127,7 @@ object GcodePreviewParser {
                             }
 
                             if (g1Counter % stride == 0) {
-                                val list = layer.tools[currentTool]
+                                val list = layer.tools.getOrPut(currentTool) { FloatList() }
                                 list.add6(curX, curY, nz, nx, ny, nz)
                                 keptSegments++
                             }
@@ -148,8 +148,8 @@ object GcodePreviewParser {
         val layers = mutableListOf<GcodeLayerSegments>()
         for (builder in layerBuilders) {
             val map = buildMap {
-                for (t in 0..3) {
-                    if (builder.tools[t].size > 0) put(t, builder.tools[t].toFloatArray())
+                for ((toolIdx, list) in builder.tools) {
+                    if (list.size > 0) put(toolIdx, list.toFloatArray())
                 }
             }
             if (map.isNotEmpty()) {
@@ -163,9 +163,9 @@ object GcodePreviewParser {
     private class LayerBuilder(
         var z: Float,
         var hasZFromExtrusion: Boolean,
-        val tools: Array<FloatList> = Array(4) { FloatList() }
+        val tools: MutableMap<Int, FloatList> = linkedMapOf()
     ) {
-        fun hasSegments(): Boolean = tools.any { it.size > 0 }
+        fun hasSegments(): Boolean = tools.values.any { it.size > 0 }
     }
 
     private fun parseAxis(line: String, axis: Char): Float? {

@@ -79,8 +79,9 @@ class MainActivity : ComponentActivity() {
                 val printerState by printerViewModel.uiState.collectAsState()
                 val slicerState by slicerViewModel.uiState.collectAsState()
 
-                // Keep Slicer part toolheads synced to loaded Creator 5 filament slots
-                LaunchedEffect(printerState.detail?.matlStationInfo, slicerState.parts.size) {
+                // Keep Slicer machine profile and part toolheads synced to the connected printer
+                LaunchedEffect(printerState.detail, slicerState.parts.size) {
+                    slicerViewModel.syncPrinterProfile(printerState.detail)
                     slicerViewModel.syncLoadedToolheads(printerState.detail)
                 }
 
@@ -161,8 +162,12 @@ class MainActivity : ComponentActivity() {
                                     onClearAll = slicerViewModel::clearParts,
                                     onAssignToolhead = slicerViewModel::assignToolhead,
                                     onRemovePart = slicerViewModel::removePart,
-                                    onQualityChange = slicerViewModel::setQuality,
+                                    onSelectMachineProfile = { id -> slicerViewModel.selectMachineProfile(id) },
+                                    onSelectPrintProfile = slicerViewModel::selectPrintProfile,
+                                    onSaveCustomProfile = slicerViewModel::saveCustomPrintProfile,
+                                    onDeleteCustomProfile = slicerViewModel::deleteCustomPrintProfile,
                                     onInfillChange = slicerViewModel::setInfill,
+                                    onInfillPatternChange = slicerViewModel::setInfillPattern,
                                     onSupportModeChange = slicerViewModel::setSupportMode,
                                     onSupportStructureChange = slicerViewModel::setSupportStructure,
                                     onAdhesionChange = slicerViewModel::setAdhesion,

@@ -5,19 +5,24 @@ import com.forge.slicer.ForgeSlicer
 import com.forge.slicer.SlicerConfig as NativeSlicerConfig
 import com.forge.slicer.SlicerModel
 import com.forge.slicer.SliceProgressListener
-import ru.ytkab0bp.slicebeam.slic3r.Native
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
+import ru.ytkab0bp.slicebeam.slic3r.Native
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
+import java.io.BufferedWriter
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.OutputStreamWriter
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
+import java.util.TimeZone
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 import kotlin.coroutines.coroutineContext
@@ -27,16 +32,20 @@ data class ToolheadProfile(
     val index: Int,
     val colorHex: String,
     val materialType: String,
+    val nozzleDiameterMm: Double = 0.4,
     val nozzleTemp: Int,
     val firstLayerNozzleTemp: Int,
     val bedTemp: Int,
     val firstLayerBedTemp: Int,
     val idleTemp: Int,
+    val chamberTemp: Int = 0,
     val densityGPerCm3: Double,
-    val fanSpeed: Int
+    val fanSpeed: Int,
+    val maxVolumetricSpeed: Double = 18.0
 )
 
-data class Creator5PrusaProfile(
+data class PrusaSliceProfile(
+    val machineProfile: MachineProfile,
     val printerOptions: Map<String, String>,
     val printOptions: Map<String, String>,
     val toolheads: List<ToolheadProfile>
@@ -44,11 +53,11 @@ data class Creator5PrusaProfile(
     /**
      * Converts this pure-Kotlin profile into a native [NativeSlicerConfig] for `libslic3r`.
      * Note: [NativeSlicerConfig.toMergedIniString] touches JNI (`PrintConfigDef`), so this
-     * conversion is intentionally separated from [ForgeSlicerRunner.buildCreator5Profile].
+     * conversion is intentionally separated from [ForgeSlicerRunner.buildPrusaProfile].
      */
     fun toSlicerConfig(): NativeSlicerConfig {
-        val cfg = NativeSlicerConfig.createMultiToolheadDefault(4)
-            .setBedSize(256.0, 256.0, 256.0)
+        val cfg = NativeSlicerConfig.createMultiToolheadDefault(machineProfile.toolheadCount.coerceAtLeast(1))
+            .setBedSize(machineProfile.bedWidthMm, machineProfile.bedDepthMm, machineProfile.bedHeightMm)
 
         for ((k, v) in printerOptions) {
             cfg.setPrinterOption(k, v)
@@ -60,7 +69,7 @@ data class Creator5PrusaProfile(
             cfg.getToolhead(th.index)
                 .setColorHex(th.colorHex)
                 .setMaterialType(th.materialType)
-                .setNozzleDiameter(0.4)
+                .setNozzleDiameter(th.nozzleDiameterMm)
                 .setFilamentDiameter(1.75)
                 .setDensity(th.densityGPerCm3)
                 .setNozzleTemp(th.nozzleTemp)
@@ -68,11 +77,22 @@ data class Creator5PrusaProfile(
                 .setBedTemp(th.bedTemp)
                 .setFirstLayerBedTemp(th.firstLayerBedTemp)
                 .setIdleTemp(th.idleTemp)
+                .setChamberTemp(th.chamberTemp)
+                .setChamberMinimalTemp(th.chamberTemp)
+                .setExtraOption("filament_max_volumetric_speed", th.maxVolumetricSpeed.toString())
+                .setExtraOption("filament_retract_length", machineProfile.retractLengthMm.toString())
+                .setExtraOption("filament_retract_speed", machineProfile.retractSpeedMmS.toString())
+                .setExtraOption("filament_deretract_speed", machineProfile.retractSpeedMmS.toString())
+                .setExtraOption("filament_retract_lift", machineProfile.retractLiftMm.toString())
+                .setExtraOption("filament_retract_length_toolchange", machineProfile.retractLengthToolchangeMm.toString())
+                .setExtraOption("filament_wipe", "1")
                 .setExtraOption("min_fan_speed", th.fanSpeed.toString())
                 .setExtraOption("max_fan_speed", th.fanSpeed.toString())
                 .setExtraOption("bridge_fan_speed", "100")
-                .setExtraOption("disable_fan_first_layers", "2")
-                .setExtraOption("full_fan_speed_layer", "3")
+                .setExtraOption("disable_fan_first_layers", "1")
+                .setExtraOption("full_fan_speed_layer", "2")
+                .setExtraOption("overhang_fan_speed_2", "100")
+                .setExtraOption("overhang_fan_speed_3", "100")
         }
         return cfg
     }
@@ -80,13 +100,47 @@ data class Creator5PrusaProfile(
 
 /**
  * Invokes the SliceBeam / PrusaSlicer native Android engine (`libslic3r` via `com.forge.slicer`)
- * configured for the 4-toolhead FlashForge Creator 5 (`256 x 256 x 256 mm`).
+ * configured dynamically from [MachineProfile] and [PrintProfile].
  */
 class ForgeSlicerRunner(private val context: Context) {
 
     companion object {
         private val HEX_COLOR_RE = Regex("^[0-9A-Fa-f]{6}([0-9A-Fa-f]{2})?$")
         private val WS_RE = Regex("\\s+")
+        private val TOOL_CMD_RE = Regex("^T(\\d+)$")
+
+        private val ORCA_INCOMPATIBLE_PRUSA_KEYS = setOf(
+            "fuzzy_skin",
+            "ironing_type",
+            "gcode_label_objects",
+            "host_type",
+            "default_filament_profile",
+            "default_print_profile",
+            "filament_settings_id",
+            "print_settings_id",
+            "printer_settings_id",
+            "thumbnails",
+            "bridge_acceleration",
+            "bridge_speed",
+            "default_acceleration",
+            "small_perimeter_speed",
+            "travel_acceleration",
+            "travel_speed",
+            "travel_speed_z",
+            "machine_max_acceleration_e",
+            "machine_max_acceleration_extruding",
+            "machine_max_acceleration_retracting",
+            "machine_max_acceleration_travel",
+            "machine_max_acceleration_x",
+            "machine_max_acceleration_y",
+            "machine_max_acceleration_z",
+            "machine_max_jerk_e",
+            "machine_max_jerk_x",
+            "machine_max_jerk_y",
+            "machine_max_jerk_z",
+            "machine_min_extruding_rate",
+            "machine_min_travel_rate"
+        )
 
         val DEFAULT_TOOLHEAD_COLORS = listOf("#FFFFFF", "#38BDF8", "#FF6B35", "#1B1B1B")
 
@@ -101,157 +155,154 @@ class ForgeSlicerRunner(private val context: Context) {
             return "#${clean.substring(0, 6).uppercase(Locale.US)}"
         }
 
-        fun resolveToolheadColors(config: SliceConfig): List<String> =
-            (0..3).map { t ->
+        fun resolveToolheadColors(config: SliceConfig): List<String> {
+            val count = config.machineProfile.toolheadCount.coerceAtLeast(1)
+            return (0 until count).map { t ->
                 normalizeHexColor(config.toolheadColors[t])
                     ?: normalizeHexColor(
                         config.parts.firstOrNull { it.toolhead == t && !it.sourceColorHex.isNullOrBlank() }?.sourceColorHex
                     )
-                    ?: DEFAULT_TOOLHEAD_COLORS[t]
+                    ?: DEFAULT_TOOLHEAD_COLORS[t % DEFAULT_TOOLHEAD_COLORS.size]
             }
+        }
 
         /**
-         * Canonical starting toolhead (0-based `0..3` for `T0..T3`), matching the lowest
-         * assigned part toolhead.
+         * Canonical starting toolhead (0-based `0..(N-1)`), matching the lowest assigned part toolhead.
          */
-        fun primaryToolhead(config: SliceConfig): Int =
-            config.parts.minOfOrNull { it.toolhead.coerceIn(0, 3) } ?: 0
+        fun primaryToolhead(config: SliceConfig): Int {
+            val maxToolIdx = (config.machineProfile.toolheadCount - 1).coerceAtLeast(0)
+            return config.parts.minOfOrNull { it.toolhead.coerceIn(0, maxToolIdx) } ?: 0
+        }
 
         /**
          * Pure JVM-testable builder producing the exact PrusaSlicer (`libslic3r`) machine,
-         * print, and 4-toolhead filament options for the FlashForge Creator 5.
+         * print, and per-toolhead filament options from [SliceConfig.machineProfile] and
+         * [SliceConfig.printProfile].
          */
-        fun buildCreator5Profile(config: SliceConfig): Creator5PrusaProfile {
+        fun buildPrusaProfile(config: SliceConfig): PrusaSliceProfile {
             require(config.parts.isNotEmpty()) { "At least one mesh part is required to slice." }
 
-            val q = config.quality
-            val activeMaterials = config.parts.map { config.toolheadMaterials[it.toolhead] ?: MaterialPreset.PLA }
-            val bedTemp = activeMaterials.maxOf { it.bedTemp }
-            val primaryTool = primaryToolhead(config)
-            val supportTool = (config.supportToolhead ?: primaryTool).coerceIn(0, 3)
-            val usedToolheads = buildSet {
-                config.parts.forEach { add(it.toolhead.coerceIn(0, 3)) }
-                if (config.supportMode != SupportMode.NONE) add(supportTool)
+            val m = config.machineProfile
+            val p = config.printProfile
+            val toolCount = m.toolheadCount.coerceAtLeast(1)
+            val maxToolIdx = toolCount - 1
+
+            val activeMaterials = config.parts.map {
+                config.toolheadMaterials[it.toolhead.coerceIn(0, maxToolIdx)] ?: MaterialPreset.PLA
             }
-            val enablePrimeTower = config.primeTowerEnabled && usedToolheads.size > 1
+            val bedTemp = activeMaterials.maxOf { it.bedTemp }.coerceAtMost(m.maxBedTemp)
+            val chamberTemp = if (m.supportsActiveChamber) {
+                activeMaterials.maxOf { it.chamberTemp }.coerceAtMost(m.maxChamberTemp)
+            } else {
+                0
+            }
+            val filterFanPwm = if (m.supportsFilterFan && activeMaterials.any { it.useFilterFan }) 200 else 0
 
-            val infillPct = config.infillPercent.coerceIn(0, 100)
-            val topLayers = ceil(1.0 / q.layerHeight - 1e-6).toInt().coerceAtLeast(3)
-            val bottomLayers = ceil(0.8 / q.layerHeight - 1e-6).toInt().coerceAtLeast(3)
+            val primaryTool = primaryToolhead(config)
+            val supportTool = (config.supportToolhead ?: primaryTool).coerceIn(0, maxToolIdx)
+            val usedToolheads = buildSet {
+                config.parts.forEach { add(it.toolhead.coerceIn(0, maxToolIdx)) }
+                if (p.supportMode != SupportMode.NONE) add(supportTool)
+            }
+            val enablePrimeTower = p.primeTowerEnabled && toolCount > 1 && usedToolheads.size > 1
 
-            val startGcode = listOf(
-                ";start_gcode",
-                "M140 S[first_layer_bed_temperature]",
-                "M106 P101 S0 ; L+R_PLA_Turbo_Fan_0-255",
-                "M106 P2 S0 ; Center_Fresh_Air_Input_Fan",
-                "M191 S0 ; Chamber temp",
-                "M106 S0 ; Model_Fan",
-                "M106 P3 S0 ; Filter_Unit_Fan",
-                "M104 T[initial_extruder] S{first_layer_temperature[initial_extruder]}",
-                "M190 S[first_layer_bed_temperature]",
-                "G90",
-                "M83",
-                "G1 Z5 F2400",
-                "T[initial_extruder]",
-                "M109 T[initial_extruder] S{first_layer_temperature[initial_extruder]}",
-                "G1 X256 Y0 Z0.2 F6000",
-                "G1 E5 F300",
-                "G1 X216 E10 F300",
-                ";start_gcode end",
-                "G90",
-                "G21",
-                "M83",
-                "SET_PRESSURE_ADVANCE ADVANCE=0.025"
-            ).joinToString("\n")
-
-            val endGcode = listOf(
-                ";end_gcode",
-                "M83",
-                "G1 X150 Y150 E-1.2 F12000",
-                "M104 T0 S0",
-                "M104 T1 S0",
-                "M104 T2 S0",
-                "M104 T3 S0",
-                "M140 S0",
-                "M106 S0",
-                "M106 P2 S0",
-                "M106 P101 S0"
-            ).joinToString("\n")
+            val infillPct = p.infillPercent.coerceIn(0, 100)
+            val topLayers = ceil(1.0 / p.layerHeight - 1e-6).toInt().coerceAtLeast(3)
+            val bottomLayers = ceil(0.6 / p.layerHeight - 1e-6).toInt().coerceAtLeast(3)
 
             val printerOptions = linkedMapOf(
                 "printer_technology" to "FFF",
-                "bed_shape" to "0x0,256x0,256x256,0x256",
-                "max_print_height" to "256",
+                "bed_shape" to m.bedShapeString,
+                "max_print_height" to m.bedHeightMm.toInt().toString(),
                 "binary_gcode" to "0",
-                "gcode_flavor" to "klipper",
-                "single_extruder_multi_material" to "0",
-                "use_relative_e_distances" to "1",
+                "gcode_flavor" to m.gcodeFlavor,
+                "single_extruder_multi_material" to
+                    if (m.multiMaterialMode == MultiMaterialMode.SINGLE_EXTRUDER_MMU) "1" else "0",
+                "single_extruder_multi_material_priming" to "0",
+                "use_relative_e_distances" to if (m.useRelativeE) "1" else "0",
                 "z_offset" to "0",
                 "min_layer_height" to "0.08",
                 "max_layer_height" to "0.32",
-                "retract_length" to "0.8",
-                "retract_lift" to "0.4",
-                "retract_speed" to "30",
-                "deretract_speed" to "30",
+                "retract_length" to m.retractLengthMm.toString(),
+                "retract_lift" to m.retractLiftMm.toString(),
+                "retract_speed" to m.retractSpeedMmS.toString(),
+                "deretract_speed" to m.retractSpeedMmS.toString(),
                 "retract_before_travel" to "2",
-                "retract_length_toolchange" to "1.2",
+                "retract_length_toolchange" to m.retractLengthToolchangeMm.toString(),
                 "retract_restart_extra_toolchange" to "0",
+                "wipe" to "1",
                 "machine_limits_usage" to "time_estimate_only",
-                "machine_max_feedrate_x" to "600",
-                "machine_max_feedrate_y" to "600",
-                "machine_max_feedrate_z" to "20",
-                "machine_max_feedrate_e" to "30",
-                "machine_max_acceleration_x" to "20000",
-                "machine_max_acceleration_y" to "20000",
-                "machine_max_acceleration_z" to "300",
-                "machine_max_acceleration_e" to "5000",
-                "machine_max_acceleration_extruding" to "5000",
-                "machine_max_acceleration_retracting" to "5000",
-                "machine_max_acceleration_travel" to "10000",
-                "machine_max_jerk_x" to "9",
-                "machine_max_jerk_y" to "9",
-                "machine_max_jerk_z" to "3",
-                "machine_max_jerk_e" to "2.5",
-                "before_layer_gcode" to ";LAYER_CHANGE\n;Z:[layer_z]\n;HEIGHT:[layer_height]",
-                "start_gcode" to startGcode,
-                "toolchange_gcode" to "T[next_extruder]",
-                "end_gcode" to endGcode
+                "machine_max_feedrate_x" to m.maxFeedrateX.toString(),
+                "machine_max_feedrate_y" to m.maxFeedrateY.toString(),
+                "machine_max_feedrate_z" to m.maxFeedrateZ.toString(),
+                "machine_max_feedrate_e" to m.maxFeedrateE.toString(),
+                "machine_max_acceleration_x" to m.maxAccelX.toString(),
+                "machine_max_acceleration_y" to m.maxAccelY.toString(),
+                "machine_max_acceleration_z" to m.maxAccelZ.toString(),
+                "machine_max_acceleration_e" to m.maxAccelE.toString(),
+                "machine_max_acceleration_extruding" to m.maxAccelX.toString(),
+                "machine_max_acceleration_retracting" to m.maxAccelE.toString(),
+                "machine_max_acceleration_travel" to "20000",
+                "machine_max_jerk_x" to m.maxJerkX.toString(),
+                "machine_max_jerk_y" to m.maxJerkY.toString(),
+                "machine_max_jerk_z" to m.maxJerkZ.toString(),
+                "machine_max_jerk_e" to m.maxJerkE.toString(),
+                "before_layer_gcode" to "",
+                "start_gcode" to m.buildStartGcode(chamberTemp, filterFanPwm),
+                "toolchange_gcode" to m.buildToolchangeGcode(),
+                "end_gcode" to m.buildEndGcode()
             )
 
             val printOptions = linkedMapOf(
-                "layer_height" to q.layerHeight.toString(),
-                "first_layer_height" to "0.2",
-                "perimeters" to q.wallLineCount.toString(),
+                "layer_height" to p.layerHeight.toString(),
+                "first_layer_height" to p.firstLayerHeight.toString(),
+                "perimeters" to p.wallLineCount.toString(),
                 "top_solid_layers" to topLayers.toString(),
                 "bottom_solid_layers" to bottomLayers.toString(),
                 "seam_position" to "aligned",
                 "fill_density" to "$infillPct%",
-                "fill_pattern" to "gyroid",
-                "perimeter_speed" to q.innerWallSpeed.toString(),
-                "external_perimeter_speed" to q.outerWallSpeed.toString(),
-                "infill_speed" to q.infillSpeed.toString(),
-                "solid_infill_speed" to q.topBottomSpeed.toString(),
-                "top_solid_infill_speed" to q.topBottomSpeed.toString(),
-                "first_layer_speed" to q.firstLayerSpeed.toString(),
-                "travel_speed" to q.travelSpeed.toString(),
+                "fill_pattern" to p.infillPattern.prusaValue,
+                "perimeter_speed" to p.innerWallSpeed.toString(),
+                "external_perimeter_speed" to p.outerWallSpeed.toString(),
+                "infill_speed" to p.infillSpeed.toString(),
+                "solid_infill_speed" to p.solidInfillSpeed.toString(),
+                "top_solid_infill_speed" to p.topBottomSpeed.toString(),
+                "small_perimeter_speed" to (p.outerWallSpeed / 2).coerceAtLeast(40).toString(),
+                "gap_fill_speed" to p.innerWallSpeed.toString(),
+                "max_print_speed" to p.innerWallSpeed.coerceAtLeast(p.infillSpeed).toString(),
+                "first_layer_speed" to p.firstLayerSpeed.toString(),
+                "travel_speed" to p.travelSpeed.toString(),
                 "bridge_speed" to "25",
                 "bridge_flow_ratio" to "0.85",
-                "default_acceleration" to "5000",
-                "perimeter_acceleration" to "4000",
-                "external_perimeter_acceleration" to "2500",
-                "infill_acceleration" to "7000",
-                "first_layer_acceleration" to "1500",
-                "travel_acceleration" to "10000",
+                "default_acceleration" to m.defaultAccel.toString(),
+                "perimeter_acceleration" to m.perimeterAccel.toString(),
+                "external_perimeter_acceleration" to m.externalPerimeterAccel.toString(),
+                "infill_acceleration" to m.infillAccel.toString(),
+                "solid_infill_acceleration" to m.solidInfillAccel.toString(),
+                "top_solid_infill_acceleration" to m.topSolidInfillAccel.toString(),
+                "first_layer_acceleration" to m.firstLayerAccel.toString(),
+                "travel_acceleration" to m.travelAccel.toString(),
+                "extrusion_width" to "0.42",
+                "external_perimeter_extrusion_width" to "0.42",
+                "perimeter_extrusion_width" to "0.45",
+                "infill_extrusion_width" to "0.45",
+                "solid_infill_extrusion_width" to "0.42",
+                "top_infill_extrusion_width" to "0.42",
+                "first_layer_extrusion_width" to "0.50",
+                "only_retract_when_crossing_perimeters" to "1",
+                "arc_fitting" to "emit_center",
+                "ooze_prevention" to if (toolCount > 1 && usedToolheads.size > 1) "1" else "0",
+                "standby_temperature_delta" to "-80",
                 "support_material_extruder" to (supportTool + 1).toString(),
                 "support_material_interface_extruder" to (supportTool + 1).toString(),
                 "wipe_tower" to if (enablePrimeTower) "1" else "0",
-                "wipe_tower_x" to "205",
-                "wipe_tower_y" to "205",
-                "wipe_tower_width" to "35",
-                "wipe_tower_brim_width" to "3"
+                "wipe_tower_x" to m.wipeTowerX.toInt().toString(),
+                "wipe_tower_y" to m.wipeTowerY.toInt().toString(),
+                "wipe_tower_width" to m.wipeTowerWidthMm.toInt().toString(),
+                "wipe_tower_brim_width" to m.wipeTowerBrimWidthMm.toInt().toString()
             )
 
-            when (config.adhesion) {
+            when (p.adhesion) {
                 AdhesionMode.NONE -> {
                     printOptions["skirts"] = "0"
                     printOptions["brim_width"] = "0"
@@ -266,13 +317,13 @@ class ForgeSlicerRunner(private val context: Context) {
                 }
             }
 
-            if (config.supportMode != SupportMode.NONE) {
+            if (p.supportMode != SupportMode.NONE) {
                 printOptions["support_material"] = "1"
                 printOptions["support_material_auto"] = "1"
                 printOptions["support_material_buildplate_only"] =
-                    if (config.supportMode == SupportMode.BUILDPLATE) "1" else "0"
+                    if (p.supportMode == SupportMode.BUILDPLATE) "1" else "0"
                 printOptions["support_material_style"] =
-                    if (config.supportStructure == SupportStructure.TREE) "organic" else "grid"
+                    if (p.supportStructure == SupportStructure.TREE) "organic" else "grid"
                 printOptions["support_material_contact_distance"] = "0.2"
                 printOptions["support_material_xy_spacing"] = "0.6"
                 printOptions["support_material_interface_layers"] = "3"
@@ -283,23 +334,29 @@ class ForgeSlicerRunner(private val context: Context) {
             }
 
             val colors = resolveToolheadColors(config)
-            val toolheads = (0..3).map { t ->
+            val toolheads = (0 until toolCount).map { t ->
                 val mat = config.toolheadMaterials[t] ?: MaterialPreset.PLA
+                val clampedNozzle = mat.nozzleTemp.coerceAtMost(m.maxNozzleTemp)
+                val clampedFirstNozzle = mat.firstLayerNozzleTemp.coerceAtMost(m.maxNozzleTemp)
                 ToolheadProfile(
                     index = t,
                     colorHex = colors[t],
                     materialType = mat.displayName,
-                    nozzleTemp = mat.nozzleTemp,
-                    firstLayerNozzleTemp = mat.nozzleTemp,
+                    nozzleDiameterMm = m.nozzleDiameterMm,
+                    nozzleTemp = clampedNozzle,
+                    firstLayerNozzleTemp = clampedFirstNozzle,
                     bedTemp = bedTemp,
                     firstLayerBedTemp = bedTemp,
-                    idleTemp = mat.standbyTemp,
+                    idleTemp = mat.standbyTemp.coerceAtMost(m.maxNozzleTemp),
+                    chamberTemp = chamberTemp,
                     densityGPerCm3 = mat.densityGPerCm3,
-                    fanSpeed = mat.fanSpeed
+                    fanSpeed = mat.fanSpeed,
+                    maxVolumetricSpeed = mat.maxVolumetricSpeed
                 )
             }
 
-            return Creator5PrusaProfile(
+            return PrusaSliceProfile(
+                machineProfile = m,
                 printerOptions = printerOptions,
                 printOptions = printOptions,
                 toolheads = toolheads
@@ -313,9 +370,10 @@ class ForgeSlicerRunner(private val context: Context) {
          *
          * Streams binary and ASCII STL triangles in O(1) memory.
          */
-        fun writeAssembly3mf(parts: List<MeshPart>, dest3mf: File) {
+        fun writeAssembly3mf(parts: List<MeshPart>, dest3mf: File, maxToolheads: Int = 4) {
             require(parts.isNotEmpty()) { "At least one mesh part is required." }
             dest3mf.parentFile?.mkdirs()
+            val maxToolIdx = (maxToolheads - 1).coerceAtLeast(0)
 
             val contentTypes = """
                 <?xml version="1.0" encoding="UTF-8"?>
@@ -354,15 +412,16 @@ class ForgeSlicerRunner(private val context: Context) {
             }
 
             val modelSettings = buildString {
+                val primary = parts.minOfOrNull { it.toolhead.coerceIn(0, maxToolIdx) } ?: 0
                 append("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
                 append("<config>\n")
                 append("  <object id=\"1000\">\n")
                 append("    <metadata key=\"name\" value=\"ForgeAssembly\"/>\n")
-                append("    <metadata key=\"extruder\" value=\"${primaryToolheadFromParts(parts) + 1}\"/>\n")
+                append("    <metadata key=\"extruder\" value=\"${primary + 1}\"/>\n")
                 parts.forEachIndexed { i, part ->
                     val partId = i + 1
                     val safeName = escapeXmlAttr(part.name.ifBlank { "part_$partId" })
-                    val extruder1Based = part.toolhead.coerceIn(0, 3) + 1
+                    val extruder1Based = part.toolhead.coerceIn(0, maxToolIdx) + 1
                     append("    <part id=\"$partId\" subtype=\"normal_part\">\n")
                     append("      <metadata key=\"name\" value=\"$safeName\"/>\n")
                     append("      <metadata key=\"extruder\" value=\"$extruder1Based\"/>\n")
@@ -379,7 +438,7 @@ class ForgeSlicerRunner(private val context: Context) {
                 writeTextEntry(zos, "Metadata/model_settings.config", modelSettings)
 
                 zos.putNextEntry(ZipEntry("3D/Objects/object_1.model"))
-                val writer = java.io.BufferedWriter(java.io.OutputStreamWriter(zos, Charsets.UTF_8), 64 * 1024)
+                val writer = BufferedWriter(OutputStreamWriter(zos, Charsets.UTF_8), 64 * 1024)
                 writer.write("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
                 writer.write("<model xmlns=\"http://schemas.microsoft.com/3dmanufacturing/core/2015/02\" unit=\"millimeter\">\n")
                 writer.write("  <resources>\n")
@@ -405,9 +464,6 @@ class ForgeSlicerRunner(private val context: Context) {
                 zos.closeEntry()
             }
         }
-
-        private fun primaryToolheadFromParts(parts: List<MeshPart>): Int =
-            parts.minOfOrNull { it.toolhead.coerceIn(0, 3) } ?: 0
 
         private fun writeTextEntry(zos: ZipOutputStream, name: String, text: String) {
             zos.putNextEntry(ZipEntry(name))
@@ -486,34 +542,71 @@ class ForgeSlicerRunner(private val context: Context) {
             return count
         }
 
+        private fun scanGcodeMetrics(gcodeFile: File): Pair<Double, Int> {
+            var maxZ = 0.0
+            var lastTool: Int? = null
+            var toolChangeCount = 0
+            gcodeFile.bufferedReader(Charsets.UTF_8, 64 * 1024).useLines { lines ->
+                for (rawLine in lines) {
+                    val trimmed = rawLine.trim()
+                    if (trimmed.startsWith(";Z:")) {
+                        val z = trimmed.removePrefix(";Z:").trim().toDoubleOrNull()
+                        if (z != null && z > maxZ) {
+                            maxZ = z
+                        }
+                    } else {
+                        val match = TOOL_CMD_RE.matchEntire(trimmed)
+                        if (match != null) {
+                            val tool = match.groupValues[1].toIntOrNull()
+                            if (tool != null) {
+                                if (lastTool != null && tool != lastTool) {
+                                    toolChangeCount++
+                                }
+                                lastTool = tool
+                            }
+                        }
+                    }
+                }
+            }
+            return maxZ to toolChangeCount
+        }
+
         /**
          * Wraps sliced `libslic3r` G-code with Flash Studio / OrcaSlicer-compatible
          * `; HEADER_BLOCK_START`, `; EXECUTABLE_BLOCK_START`, and `; CONFIG_BLOCK_START`
-         * metadata so Creator 5 thumbnails/filament bars and external G-code viewers
-         * display accurate multi-color toolhead usage.
+         * metadata when [MachineProfile.postProcessMode] is [GcodePostProcessMode.FLASHFORGE_ORCA].
          */
-        fun postProcessCreator5Gcode(gcodeFile: File, config: SliceConfig, stats: SliceResult) {
-            val activeMaterials = config.parts.map { config.toolheadMaterials[it.toolhead] ?: MaterialPreset.PLA }
-            val bedTemp = activeMaterials.maxOfOrNull { it.bedTemp } ?: 60
-            val initialTool = primaryToolhead(config)
-            val supportTool = (config.supportToolhead ?: initialTool).coerceIn(0, 3)
-            val usedToolheads = buildSet {
-                config.parts.forEach { add(it.toolhead.coerceIn(0, 3)) }
-                if (config.supportMode != SupportMode.NONE) add(supportTool)
+        fun postProcessGcode(gcodeFile: File, config: SliceConfig, stats: SliceResult) {
+            val m = config.machineProfile
+            if (m.postProcessMode == GcodePostProcessMode.PRUSA_STANDARD) return
+
+            val p = config.printProfile
+            val toolCount = m.toolheadCount.coerceAtLeast(1)
+            val maxToolIdx = toolCount - 1
+
+            val activeMaterials = config.parts.map {
+                config.toolheadMaterials[it.toolhead.coerceIn(0, maxToolIdx)] ?: MaterialPreset.PLA
             }
-            val enablePrimeTower = config.primeTowerEnabled && usedToolheads.size > 1
+            val bedTemp = (activeMaterials.maxOfOrNull { it.bedTemp } ?: 60).coerceAtMost(m.maxBedTemp)
+            val initialTool = primaryToolhead(config)
+            val supportTool = (config.supportToolhead ?: initialTool).coerceIn(0, maxToolIdx)
+            val usedToolheads = buildSet {
+                config.parts.forEach { add(it.toolhead.coerceIn(0, maxToolIdx)) }
+                if (p.supportMode != SupportMode.NONE) add(supportTool)
+            }
+            val enablePrimeTower = p.primeTowerEnabled && toolCount > 1 && usedToolheads.size > 1
 
             val colors = resolveToolheadColors(config)
-            val materials = (0..3).map { config.toolheadMaterials[it] ?: MaterialPreset.PLA }
+            val materials = (0 until toolCount).map { config.toolheadMaterials[it] ?: MaterialPreset.PLA }
             val filamentColorsStr = colors.joinToString(";")
             val filamentTypesStr = materials.joinToString(";") { it.displayName }
 
             val metersByTool = if (stats.filamentUsedMetersByTool.isNotEmpty()) {
-                List(4) { idx -> stats.filamentUsedMetersByTool.getOrElse(idx) { 0.0 } }
+                List(toolCount) { idx -> stats.filamentUsedMetersByTool.getOrElse(idx) { 0.0 } }
             } else if (stats.filamentUsedMeters > 0.0) {
-                List(4) { idx -> if (idx == initialTool) stats.filamentUsedMeters else 0.0 }
+                List(toolCount) { idx -> if (idx == initialTool) stats.filamentUsedMeters else 0.0 }
             } else {
-                List(4) { 0.0 }
+                List(toolCount) { 0.0 }
             }
             val mmByTool = metersByTool.map { it * 1000.0 }
             val crossSectionMm2 = Math.PI * 0.875 * 0.875
@@ -522,17 +615,114 @@ class ForgeSlicerRunner(private val context: Context) {
             val totalGrams = gramsByTool.sum()
             val totalMeters = if (stats.filamentUsedMeters > 0.0) stats.filamentUsedMeters else metersByTool.sum()
 
+            val (scannedMaxZ, toolChangeCount) = scanGcodeMetrics(gcodeFile)
+            val maxZ = if (scannedMaxZ > 0.0) scannedMaxZ else stats.layerCount * p.layerHeight
+
+            val rawUsed1Based = (0 until toolCount)
+                .filter { metersByTool[it] > 0.0 }
+                .map { it + 1 }
+                .ifEmpty { usedToolheads.sorted().map { it + 1 } }
+            val initial1Based = initialTool + 1
+            val usedFilaments1Based = if (initial1Based in rawUsed1Based) {
+                listOf(initial1Based) + rawUsed1Based.filter { it != initial1Based }
+            } else {
+                rawUsed1Based
+            }
+
+            val timestampUtc = SimpleDateFormat("yyyy-MM-dd 'at' HH:mm:ss", Locale.US).apply {
+                timeZone = TimeZone.getTimeZone("UTC")
+            }.format(Date())
+
             val h = stats.estimatedTimeSeconds / 3600
-            val m = (stats.estimatedTimeSeconds % 3600) / 60
+            val min = (stats.estimatedTimeSeconds % 3600) / 60
             val s = stats.estimatedTimeSeconds % 60
+            val densityStr = materials.joinToString(",") { "%.2f".format(Locale.US, it.densityGPerCm3) }
+            val diameterStr = List(toolCount) { "1.75" }.joinToString(",")
             val header = buildString {
-                append("; estimated printing time (normal mode) = 0d ${h}h ${m}m ${s}s\n")
+                append("; estimated printing time (normal mode) = 0d ${h}h ${min}m ${s}s\n")
                 append("; HEADER_BLOCK_START\n")
-                append("; generated by Forge Mobile Slicer (PrusaSlicer)\n")
+                append("; generated by OrcaSlicer 2.5.2 on $timestampUtc\n")
                 append("; total layer number: ${stats.layerCount}\n")
-                append("; filament_diameter: 1.75,1.75,1.75,1.75\n")
+                append("; filament_density: $densityStr\n")
+                append("; filament_diameter: $diameterStr\n")
+                append("; max_z_height: ${"%.2f".format(Locale.US, maxZ)}\n")
+                if (usedFilaments1Based.isNotEmpty()) {
+                    append("; filament: ${usedFilaments1Based.joinToString(",")}\n")
+                }
                 append("; filament_colour: $filamentColorsStr\n")
                 append("; filament_type: $filamentTypesStr\n")
+                append("; HEADER_BLOCK_END\n")
+                append("; EXECUTABLE_BLOCK_START\n")
+            }
+
+            val singleMmuFlag = if (m.multiMaterialMode == MultiMaterialMode.SINGLE_EXTRUDER_MMU) 1 else 0
+            val nozzleDiaStr = List(toolCount) { m.nozzleDiameterMm.toString() }.joinToString(",")
+            val nozzleTempsStr = materials.joinToString(",") {
+                it.nozzleTemp.coerceAtMost(m.maxNozzleTemp).toString()
+            }
+            val firstLayerNozzleTempsStr = materials.joinToString(",") {
+                it.firstLayerNozzleTemp.coerceAtMost(m.maxNozzleTemp).toString()
+            }
+            val bedTempStr = List(toolCount) { bedTemp }.joinToString(",")
+            val defaultColorStr = ";".repeat((toolCount - 1).coerceAtLeast(0))
+            val topShellLayers = ceil(1.0 / p.layerHeight - 1e-6).toInt().coerceAtLeast(3)
+            val bottomShellLayers = ceil(0.6 / p.layerHeight - 1e-6).toInt().coerceAtLeast(3)
+            val orcaOverrides = linkedMapOf(
+                "filament_colour" to filamentColorsStr,
+                "extruder_colour" to filamentColorsStr,
+                "filament_multi_colour" to filamentColorsStr,
+                "default_filament_colour" to defaultColorStr,
+                "filament_type" to filamentTypesStr,
+                "filament_diameter" to diameterStr,
+                "filament_density" to densityStr,
+                "filament_vendor" to List(toolCount) { "Generic" }.joinToString(";"),
+                "nozzle_diameter" to nozzleDiaStr,
+                "nozzle_temperature" to nozzleTempsStr,
+                "nozzle_temperature_initial_layer" to firstLayerNozzleTempsStr,
+                "temperature" to nozzleTempsStr,
+                "hot_plate_temp" to bedTempStr,
+                "hot_plate_temp_initial_layer" to bedTempStr,
+                "bed_temperature" to bedTempStr,
+                "layer_height" to p.layerHeight.toString(),
+                "initial_layer_print_height" to p.firstLayerHeight.toString(),
+                "wall_loops" to p.wallLineCount.toString(),
+                "top_shell_layers" to topShellLayers.toString(),
+                "bottom_shell_layers" to bottomShellLayers.toString(),
+                "sparse_infill_density" to "${p.infillPercent.coerceIn(0, 100)}%",
+                "sparse_infill_pattern" to p.infillPattern.prusaValue,
+                "outer_wall_speed" to List(toolCount) { p.outerWallSpeed.toString() }.joinToString(","),
+                "inner_wall_speed" to List(toolCount) { p.innerWallSpeed.toString() }.joinToString(","),
+                "sparse_infill_speed" to List(toolCount) { p.infillSpeed.toString() }.joinToString(","),
+                "internal_solid_infill_speed" to List(toolCount) { p.solidInfillSpeed.toString() }.joinToString(","),
+                "top_surface_speed" to List(toolCount) { p.topBottomSpeed.toString() }.joinToString(","),
+                "initial_layer_speed" to List(toolCount) { p.firstLayerSpeed.toString() }.joinToString(","),
+                "travel_speed" to List(toolCount) { p.travelSpeed.toString() }.joinToString(","),
+                "enable_support" to if (p.supportMode != SupportMode.NONE) "1" else "0",
+                "brim_type" to if (p.adhesion == AdhesionMode.BRIM) "outer_only" else "no_brim",
+                "skirt_loops" to if (p.adhesion == AdhesionMode.SKIRT) "2" else "0",
+                "enable_arc_fitting" to "enabled",
+                "ooze_prevention" to if (toolCount > 1 && usedToolheads.size > 1) "1" else "0",
+                "printable_area" to m.bedShapeString,
+                "printable_height" to m.bedHeightMm.toInt().toString(),
+                "printer_model" to m.modelName,
+                "printer_variant" to m.nozzleDiameterMm.toString(),
+                "gcode_flavor" to m.gcodeFlavor,
+                "use_relative_e_distances" to if (m.useRelativeE) "1" else "0",
+                "single_extruder_multi_material" to singleMmuFlag.toString(),
+                "enable_prime_tower" to if (enablePrimeTower) "1" else "0",
+                "wipe_tower" to if (enablePrimeTower) "1" else "0",
+                "gcode_label_objects" to "0",
+                "host_type" to "octoprint",
+                "ironing_type" to "no ironing",
+                "forge_slicer" to "Forge Mobile Slicer",
+                "first_layer_bed_temperature" to bedTemp.toString(),
+                "bed_shape" to m.bedShapeString,
+                "first_layer_temperature" to materials[initialTool].firstLayerNozzleTemp.coerceAtMost(m.maxNozzleTemp).toString(),
+                "first_layer_height" to p.firstLayerHeight.toString()
+            )
+
+            val summaryFooter = buildString {
+                append("\n")
                 if (totalMeters > 0.0) {
                     append("; filament used [mm] = ${mmByTool.joinToString(", ") { "%.2f".format(Locale.US, it) }}\n")
                     append("; filament used [m] = ${"%.3f".format(Locale.US, totalMeters)}\n")
@@ -540,47 +730,65 @@ class ForgeSlicerRunner(private val context: Context) {
                     append("; filament used [g] = ${gramsByTool.joinToString(", ") { "%.2f".format(Locale.US, it) }}\n")
                     append("; total filament used [g] = ${"%.2f".format(Locale.US, totalGrams)}\n")
                 }
-                append("; HEADER_BLOCK_END\n")
-                append("; EXECUTABLE_BLOCK_START\n")
+                append("; total filament change = $toolChangeCount\n")
+                append("; total layers count = ${stats.layerCount}\n")
+                append("; estimated printing time (normal mode) = ${h}h ${min}m ${s}s\n")
             }
 
-            val configBlock = buildString {
-                append("\n; CONFIG_BLOCK_START\n")
-                append("; filament_colour = $filamentColorsStr\n")
-                append("; extruder_colour = $filamentColorsStr\n")
-                append("; filament_type = $filamentTypesStr\n")
-                append("; filament_diameter = 1.75,1.75,1.75,1.75\n")
-                append("; filament_density = ${materials.joinToString(",") { "%.2f".format(Locale.US, it.densityGPerCm3) }}\n")
-                append("; nozzle_diameter = 0.4,0.4,0.4,0.4\n")
-                append("; nozzle_temperature = ${materials.joinToString(",") { it.nozzleTemp.toString() }}\n")
-                append("; nozzle_temperature_initial_layer = ${materials.joinToString(",") { it.nozzleTemp.toString() }}\n")
-                append("; hot_plate_temp = ${List(4) { bedTemp }.joinToString(",")}\n")
-                append("; hot_plate_temp_initial_layer = ${List(4) { bedTemp }.joinToString(",")}\n")
-                append("; bed_temperature = ${List(4) { bedTemp }.joinToString(",")}\n")
-                append("; first_layer_bed_temperature = ${List(4) { bedTemp }.joinToString(",")}\n")
-                append("; layer_height = ${config.quality.layerHeight}\n")
-                append("; initial_layer_print_height = 0.2\n")
-                append("; printable_area = 0x0,256x0,256x256,0x256\n")
-                append("; printable_height = 256\n")
-                append("; printer_model = FlashForge Creator 5\n")
-                append("; gcode_flavor = klipper\n")
-                append("; use_relative_e_distances = 1\n")
-                append("; single_extruder_multi_material = 0\n")
-                append("; enable_prime_tower = ${if (enablePrimeTower) 1 else 0}\n")
-                append("; CONFIG_BLOCK_END\n")
-            }
-
+            val prusaConfigEntries = linkedMapOf<String, String>()
             val tmpFile = File(gcodeFile.parentFile, "${gcodeFile.name}.tmp")
             tmpFile.bufferedWriter(Charsets.UTF_8, 64 * 1024).use { out ->
                 out.write(header)
+                var inPrusaConfigBlock = false
                 gcodeFile.bufferedReader(Charsets.UTF_8, 64 * 1024).useLines { lines ->
                     for (rawLine in lines) {
+                        val trimmed = rawLine.trim()
+                        if (trimmed == "; prusaslicer_config = begin") {
+                            inPrusaConfigBlock = true
+                            continue
+                        }
+                        if (inPrusaConfigBlock) {
+                            if (trimmed == "; prusaslicer_config = end") {
+                                inPrusaConfigBlock = false
+                            } else if (trimmed.startsWith(";")) {
+                                val eqIdx = trimmed.indexOf('=')
+                                if (eqIdx > 1) {
+                                    val key = trimmed.substring(1, eqIdx).trim()
+                                    val value = trimmed.substring(eqIdx + 1).trim()
+                                    if (key.isNotEmpty()) {
+                                        prusaConfigEntries[key] = value
+                                    }
+                                }
+                            }
+                            continue
+                        }
+                        if (trimmed.startsWith("; generated by ") ||
+                            trimmed.startsWith("; filament used [") ||
+                            trimmed.startsWith("; total filament used") ||
+                            trimmed.startsWith("; estimated printing time (normal mode) =") ||
+                            trimmed.startsWith("; estimated first layer printing time")
+                        ) {
+                            continue
+                        }
                         out.write(rawLine)
                         out.newLine()
                     }
                 }
                 out.write("; EXECUTABLE_BLOCK_END\n")
+                val configBlock = buildString {
+                    append("\n; CONFIG_BLOCK_START\n")
+                    for ((k, v) in prusaConfigEntries) {
+                        if (k !in orcaOverrides && k !in ORCA_INCOMPATIBLE_PRUSA_KEYS) {
+                            append("; $k = $v\n")
+                        }
+                    }
+                    for ((k, v) in orcaOverrides) {
+                        append("; $k = $v\n")
+                    }
+                    append("; CONFIG_BLOCK_END\n")
+                }
                 out.write(configBlock)
+                out.write(summaryFooter)
             }
             if (tmpFile.exists() && tmpFile.length() > 0) {
                 gcodeFile.delete()
@@ -608,8 +816,11 @@ class ForgeSlicerRunner(private val context: Context) {
         runCatching {
             ensureInitialized().getOrThrow()
 
+            val m = config.machineProfile
+            val toolCount = m.toolheadCount.coerceAtLeast(1)
+
             onProgress(SliceProgress("Loading 3D model into PrusaSlicer...", 0.04f))
-            val slicerConfig = buildCreator5Profile(config).toSlicerConfig()
+            val slicerConfig = buildPrusaProfile(config).toSlicerConfig()
 
             val tempAssemblyFile = File(
                 outputGcode.parentFile ?: context.cacheDir,
@@ -632,16 +843,16 @@ class ForgeSlicerRunner(private val context: Context) {
                         // so all objects rotate coherently around their shared assembly pivot.
                         nativeModel.close()
                     } else {
-                        applyToolheadsToNativeModel(nativeModel, objects, config.parts)
-                        applyTransformAndCenterOnBed(nativeModel, transform)
+                        applyToolheadsToNativeModel(nativeModel, objects, config.parts, toolCount)
+                        applyTransformAndCenterOnBed(nativeModel, transform, m)
                         model = nativeModel
                     }
                 }
 
                 if (model == null) {
-                    writeAssembly3mf(config.parts, tempAssemblyFile)
+                    writeAssembly3mf(config.parts, tempAssemblyFile, maxToolheads = toolCount)
                     val loaded = ForgeSlicer.loadModel(tempAssemblyFile)
-                    applyToolheadsToNativeModel(loaded, loaded.objects, config.parts)
+                    applyToolheadsToNativeModel(loaded, loaded.objects, config.parts, toolCount)
                     model = loaded
                 }
 
@@ -666,10 +877,10 @@ class ForgeSlicerRunner(private val context: Context) {
                     coroutineContext.ensureActive()
                 }
 
-                onProgress(SliceProgress("Formatting Creator 5 G-code...", 0.97f))
+                onProgress(SliceProgress("Formatting G-code...", 0.97f))
                 val layerCount = countLayersInGcode(outputGcode)
                 val mmPerTool = nativeResult.usedFilamentMmPerExtruder
-                val metersByTool = List(4) { idx ->
+                val metersByTool = List(toolCount) { idx ->
                     (mmPerTool.getOrElse(idx) { 0.0 }) / 1000.0
                 }
                 val totalMeters = (nativeResult.totalUsedFilamentMm / 1000.0).let { total ->
@@ -683,7 +894,7 @@ class ForgeSlicerRunner(private val context: Context) {
                     filamentUsedMetersByTool = metersByTool
                 )
 
-                postProcessCreator5Gcode(outputGcode, config, stats)
+                postProcessGcode(outputGcode, config, stats)
                 onProgress(SliceProgress("Done", 1.0f))
                 stats
             } finally {
@@ -696,10 +907,12 @@ class ForgeSlicerRunner(private val context: Context) {
     private fun applyToolheadsToNativeModel(
         model: SlicerModel,
         objects: List<SlicerModel.ModelObjectInfo>,
-        uiParts: List<MeshPart>
+        uiParts: List<MeshPart>,
+        maxToolheads: Int
     ) {
         val modelUiParts = uiParts.filterNot { it.isPaintedInlay }
         if (modelUiParts.isEmpty()) return
+        val maxToolIdx = (maxToolheads - 1).coerceAtLeast(0)
 
         val availableByName = modelUiParts.groupBy { it.name }.mapValues { it.value.toMutableList() }
         var seqIdx = 0
@@ -710,13 +923,17 @@ class ForgeSlicerRunner(private val context: Context) {
                     ?: modelUiParts.getOrNull(seqIdx)
                 seqIdx++
                 if (matched != null) {
-                    model.setPartExtruder(obj.index, part.volumeIndex, matched.toolhead.coerceIn(0, 3) + 1)
+                    model.setPartExtruder(obj.index, part.volumeIndex, matched.toolhead.coerceIn(0, maxToolIdx) + 1)
                 }
             }
         }
     }
 
-    private fun applyTransformAndCenterOnBed(model: SlicerModel, transform: PartTransform) {
+    private fun applyTransformAndCenterOnBed(
+        model: SlicerModel,
+        transform: PartTransform,
+        machine: MachineProfile
+    ) {
         val count = model.objectCount
         if (transform.scalePercent != 100f) {
             val s = transform.scaleFactor.toDouble()
@@ -737,15 +954,16 @@ class ForgeSlicerRunner(private val context: Context) {
         if (bb.size >= 6) {
             val sizeX = (bb[3] - bb[0]).toFloat()
             val sizeY = (bb[4] - bb[1]).toFloat()
-            val maxOffX = (128f - sizeX / 2f - 2f).coerceAtLeast(0f)
-            val maxOffY = (128f - sizeY / 2f - 2f).coerceAtLeast(0f)
+            val halfW = machine.bedCenterX
+            val halfD = machine.bedCenterY
+            val maxOffX = (halfW - sizeX / 2f - 2f).coerceAtLeast(0f)
+            val maxOffY = (halfD - sizeY / 2f - 2f).coerceAtLeast(0f)
             val clampedX = transform.offsetX.coerceIn(-maxOffX, maxOffX).toDouble()
             val clampedY = transform.offsetY.coerceIn(-maxOffY, maxOffY).toDouble()
             val cx = (bb[0] + bb[3]) / 2.0
             val cy = (bb[1] + bb[4]) / 2.0
             val minZ = bb[2]
-            model.translateAll(128.0 - cx + clampedX, 128.0 - cy + clampedY, -minZ)
+            model.translateAll(halfW - cx + clampedX, halfD - cy + clampedY, -minZ)
         }
     }
 }
-

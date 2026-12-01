@@ -3,6 +3,7 @@ package com.forge.creator5.ui
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -17,14 +18,17 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.Print
 import androidx.compose.material.icons.filled.Save
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -35,10 +39,16 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -51,8 +61,8 @@ import androidx.compose.ui.unit.sp
 import com.forge.creator5.lan.Creator5Detail
 import com.forge.creator5.slicer.AdhesionMode
 import com.forge.creator5.slicer.BoundingBox
+import com.forge.creator5.slicer.InfillPattern
 import com.forge.creator5.slicer.MeshPart
-import com.forge.creator5.slicer.QualityPreset
 import com.forge.creator5.slicer.StlUtils
 import com.forge.creator5.slicer.SupportMode
 import com.forge.creator5.slicer.SupportStructure
@@ -66,8 +76,12 @@ fun SlicerScreen(
     onClearAll: () -> Unit,
     onAssignToolhead: (String, Int) -> Unit,
     onRemovePart: (String) -> Unit,
-    onQualityChange: (QualityPreset) -> Unit,
+    onSelectMachineProfile: (String) -> Unit,
+    onSelectPrintProfile: (String) -> Unit,
+    onSaveCustomProfile: (String) -> Unit,
+    onDeleteCustomProfile: (String) -> Unit,
     onInfillChange: (Int) -> Unit,
+    onInfillPatternChange: (InfillPattern) -> Unit,
     onSupportModeChange: (SupportMode) -> Unit,
     onSupportStructureChange: (SupportStructure) -> Unit,
     onAdhesionChange: (AdhesionMode) -> Unit,
@@ -84,20 +98,25 @@ fun SlicerScreen(
     onPrintGcode: (File) -> Unit,
     onSaveGcodeToPhone: (File) -> Unit
 ) {
+    val machine = state.selectedMachineProfile
+    val toolCount = machine.toolheadCount.coerceAtLeast(1)
     val slots = printerDetail?.matlStationInfo?.slotInfos.orEmpty()
     val loadedToolheads: Set<Int> = if (slots.isEmpty()) {
-        setOf(0, 1, 2, 3) // Allow all when printer is offline/unknown
+        (0 until toolCount).toSet() // Allow all when printer is offline/unknown
     } else {
-        slots.filter { it.hasFilament }.map { (it.slotId - 1).coerceIn(0, 3) }.toSet().ifEmpty { setOf(0) }
+        slots.filter { it.hasFilament }
+            .map { (it.slotId - 1).coerceIn(0, toolCount - 1) }
+            .toSet()
+            .ifEmpty { setOf(0) }
     }
 
-    val slotColors = (0..3).map { idx ->
+    val slotColors = (0 until toolCount).map { idx ->
         val printerHex = slots
             .firstOrNull { it.slotId == idx + 1 && it.hasFilament }
             ?.materialColor
             ?.ifBlank { null }
         val modelHex = state.parts.firstOrNull { it.toolhead == idx && !it.sourceColorHex.isNullOrBlank() }?.sourceColorHex
-        // Always render using the Creator 5's actual loaded toolhead color when connected;
+        // Always render using the printer's actual loaded toolhead color when connected;
         // fall back to the .3mf color only if the printer is offline.
         parseToolColor(printerHex ?: modelHex, idx)
     }
@@ -114,10 +133,13 @@ fun SlicerScreen(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column {
+                Column(modifier = Modifier.weight(1f)) {
                     Text("Mobile Slicer", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                    val bedDims = "${machine.bedWidthMm.toInt()}×${machine.bedDepthMm.toInt()}×${machine.bedHeightMm.toInt()} mm"
+                    val toolsLabel = if (toolCount > 1) "$toolCount Toolheads" else "1 Toolhead"
+                    val chamberSuffix = if (machine.supportsActiveChamber) " • Heated Chamber" else ""
                     Text(
-                        "Creator 5 • 256×256×256 mm • 4 Toolheads",
+                        "${machine.displayName} • $bedDims • $toolsLabel$chamberSuffix",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -218,6 +240,7 @@ fun SlicerScreen(
             items(state.parts, key = { it.id }) { part ->
                 MeshPartCard(
                     part = part,
+                    toolheadCount = toolCount,
                     slotColors = slotColors,
                     loadedToolheads = loadedToolheads,
                     onAssignToolhead = { t -> onAssignToolhead(part.id, t) },
@@ -229,8 +252,12 @@ fun SlicerScreen(
         item {
             SliceSettingsCard(
                 state = state,
-                onQualityChange = onQualityChange,
+                onSelectMachineProfile = onSelectMachineProfile,
+                onSelectPrintProfile = onSelectPrintProfile,
+                onSaveCustomProfile = onSaveCustomProfile,
+                onDeleteCustomProfile = onDeleteCustomProfile,
                 onInfillChange = onInfillChange,
+                onInfillPatternChange = onInfillPatternChange,
                 onSupportModeChange = onSupportModeChange,
                 onSupportStructureChange = onSupportStructureChange,
                 onAdhesionChange = onAdhesionChange,
@@ -357,6 +384,7 @@ fun SlicerScreen(
 @Composable
 private fun MeshPartCard(
     part: MeshPart,
+    toolheadCount: Int,
     slotColors: List<Color>,
     loadedToolheads: Set<Int>,
     onAssignToolhead: (Int) -> Unit,
@@ -411,40 +439,42 @@ private fun MeshPartCard(
                 )
             }
 
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                for (t in 0..3) {
-                    val isLoaded = t in loadedToolheads
-                    val selected = part.toolhead == t
-                    Row(
-                        modifier = Modifier
-                            .alpha(if (isLoaded) 1f else 0.35f)
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(
-                                if (selected && isLoaded) MaterialTheme.colorScheme.primaryContainer
-                                else MaterialTheme.colorScheme.surfaceVariant
-                            )
-                            .border(
-                                width = if (selected && isLoaded) 1.5.dp else 0.dp,
-                                color = if (selected && isLoaded) MaterialTheme.colorScheme.primary else Color.Transparent,
-                                shape = RoundedCornerShape(8.dp)
-                            )
-                            .clickable(enabled = isLoaded) { onAssignToolhead(t) }
-                            .padding(horizontal = 10.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Box(
+            if (toolheadCount > 1) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    for (t in 0 until toolheadCount) {
+                        val isLoaded = t in loadedToolheads
+                        val selected = part.toolhead == t
+                        Row(
                             modifier = Modifier
-                                .size(12.dp)
-                                .clip(CircleShape)
-                                .background(if (isLoaded) slotColors[t] else Color.Transparent)
-                                .border(1.dp, if (isLoaded) Color.White.copy(alpha = 0.5f) else Color.Gray, CircleShape)
-                        )
-                        Text(
-                            text = if (isLoaded) "T$t" else "T$t",
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.Bold
-                        )
+                                .alpha(if (isLoaded) 1f else 0.35f)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(
+                                    if (selected && isLoaded) MaterialTheme.colorScheme.primaryContainer
+                                    else MaterialTheme.colorScheme.surfaceVariant
+                                )
+                                .border(
+                                    width = if (selected && isLoaded) 1.5.dp else 0.dp,
+                                    color = if (selected && isLoaded) MaterialTheme.colorScheme.primary else Color.Transparent,
+                                    shape = RoundedCornerShape(8.dp)
+                                )
+                                .clickable(enabled = isLoaded) { onAssignToolhead(t) }
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(12.dp)
+                                    .clip(CircleShape)
+                                    .background(if (isLoaded) slotColors.getOrElse(t) { Color.Gray } else Color.Transparent)
+                                    .border(1.dp, if (isLoaded) Color.White.copy(alpha = 0.5f) else Color.Gray, CircleShape)
+                            )
+                            Text(
+                                text = "T$t",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
                     }
                 }
             }
@@ -455,13 +485,58 @@ private fun MeshPartCard(
 @Composable
 private fun SliceSettingsCard(
     state: SlicerUiState,
-    onQualityChange: (QualityPreset) -> Unit,
+    onSelectMachineProfile: (String) -> Unit,
+    onSelectPrintProfile: (String) -> Unit,
+    onSaveCustomProfile: (String) -> Unit,
+    onDeleteCustomProfile: (String) -> Unit,
     onInfillChange: (Int) -> Unit,
+    onInfillPatternChange: (InfillPattern) -> Unit,
     onSupportModeChange: (SupportMode) -> Unit,
     onSupportStructureChange: (SupportStructure) -> Unit,
     onAdhesionChange: (AdhesionMode) -> Unit,
     onPrimeTowerChange: (Boolean) -> Unit
 ) {
+    val machine = state.selectedMachineProfile
+    val profile = state.activePrintProfile
+    var showSaveDialog by remember { mutableStateOf(false) }
+    var newProfileName by remember { mutableStateOf("") }
+
+    if (showSaveDialog) {
+        AlertDialog(
+            onDismissRequest = { showSaveDialog = false },
+            title = { Text("Save Print Profile") },
+            text = {
+                OutlinedTextField(
+                    value = newProfileName,
+                    onValueChange = { newProfileName = it },
+                    label = { Text("Profile Name") },
+                    placeholder = { Text("e.g. Fast Multicolor") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        if (newProfileName.isNotBlank()) {
+                            onSaveCustomProfile(newProfileName)
+                            newProfileName = ""
+                            showSaveDialog = false
+                        }
+                    },
+                    enabled = newProfileName.isNotBlank()
+                ) {
+                    Text("Save")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showSaveDialog = false }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
         modifier = Modifier.fillMaxWidth()
@@ -470,26 +545,98 @@ private fun SliceSettingsCard(
             modifier = Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Text("Print Settings", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+            Text("Profiles & Settings", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
 
-            Text("Quality", style = MaterialTheme.typography.labelMedium)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                QualityPreset.entries.forEach { q ->
+            Text("Printer Profile", style = MaterialTheme.typography.labelMedium)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                state.machineProfiles.forEach { m ->
                     FilterChip(
-                        selected = state.quality == q,
-                        onClick = { onQualityChange(q) },
-                        label = { Text(q.name.lowercase().replaceFirstChar { it.uppercase() }) }
+                        selected = m.id == machine.id,
+                        onClick = { onSelectMachineProfile(m.id) },
+                        label = { Text(m.displayName) }
                     )
                 }
             }
 
-            Text("Infill: ${state.infillPercent}%", style = MaterialTheme.typography.labelMedium)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                val modSuffix = if (state.isProfileModified) " (Modified)" else ""
+                Text("Print Profile$modSuffix", style = MaterialTheme.typography.labelMedium)
+                TextButton(
+                    onClick = {
+                        newProfileName = if (state.isProfileModified) "${profile.name} Custom" else ""
+                        showSaveDialog = true
+                    },
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                ) {
+                    Text(if (state.isProfileModified) "Save As..." else "New Profile")
+                }
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                state.printProfiles.forEach { p ->
+                    val isSelected = p.id == state.selectedPrintProfileId
+                    FilterChip(
+                        selected = isSelected,
+                        onClick = { onSelectPrintProfile(p.id) },
+                        label = { Text(p.name, maxLines = 1) },
+                        trailingIcon = if (!p.isBuiltIn && isSelected) {
+                            {
+                                Icon(
+                                    imageVector = Icons.Default.Close,
+                                    contentDescription = "Delete profile",
+                                    modifier = Modifier
+                                        .size(16.dp)
+                                        .clickable { onDeleteCustomProfile(p.id) }
+                                )
+                            }
+                        } else {
+                            null
+                        }
+                    )
+                }
+            }
+            Text(
+                text = "Layer ${profile.layerHeight}mm • ${profile.wallLineCount} walls • ${profile.printSpeed}mm/s",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+
+            Text("Infill: ${profile.infillPercent}%", style = MaterialTheme.typography.labelMedium)
             Slider(
-                value = state.infillPercent.toFloat(),
+                value = profile.infillPercent.toFloat(),
                 onValueChange = { onInfillChange(it.toInt()) },
                 valueRange = 0f..100f,
                 steps = 19
             )
+
+            Text("Infill Pattern", style = MaterialTheme.typography.labelMedium)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                InfillPattern.entries.forEach { pattern ->
+                    FilterChip(
+                        selected = profile.infillPattern == pattern,
+                        onClick = { onInfillPatternChange(pattern) },
+                        label = { Text(pattern.displayName) }
+                    )
+                }
+            }
 
             Text("Supports", style = MaterialTheme.typography.labelMedium)
             Row(
@@ -498,19 +645,19 @@ private fun SliceSettingsCard(
             ) {
                 SupportMode.entries.forEach { m ->
                     FilterChip(
-                        selected = state.supportMode == m,
+                        selected = profile.supportMode == m,
                         onClick = { onSupportModeChange(m) },
                         label = { Text(m.displayName, fontSize = 11.sp, maxLines = 1) }
                     )
                 }
             }
 
-            if (state.supportMode != SupportMode.NONE) {
+            if (profile.supportMode != SupportMode.NONE) {
                 Text("Support Style", style = MaterialTheme.typography.labelMedium)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     SupportStructure.entries.forEach { st ->
                         FilterChip(
-                            selected = state.supportStructure == st,
+                            selected = profile.supportStructure == st,
                             onClick = { onSupportStructureChange(st) },
                             label = { Text(st.displayName) }
                         )
@@ -522,35 +669,37 @@ private fun SliceSettingsCard(
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 AdhesionMode.entries.forEach { a ->
                     FilterChip(
-                        selected = state.adhesion == a,
+                        selected = profile.adhesion == a,
                         onClick = { onAdhesionChange(a) },
                         label = { Text(a.displayName) }
                     )
                 }
             }
 
-            val usedToolCount = state.parts.map { it.toolhead }.distinct().size
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text("Prime Tower", style = MaterialTheme.typography.labelMedium)
-                    Text(
-                        text = if (usedToolCount > 1) {
-                            "Re-primes nozzle pressure after toolhead switches"
-                        } else {
-                            "Auto-used only when 2+ toolheads are assigned"
-                        },
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+            if (machine.toolheadCount > 1) {
+                val usedToolCount = state.parts.map { it.toolhead }.distinct().size
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Prime Tower", style = MaterialTheme.typography.labelMedium)
+                        Text(
+                            text = if (usedToolCount > 1) {
+                                "Re-primes nozzle pressure after toolhead switches"
+                            } else {
+                                "Auto-used only when 2+ toolheads are assigned"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = profile.primeTowerEnabled,
+                        onCheckedChange = onPrimeTowerChange
                     )
                 }
-                Switch(
-                    checked = state.primeTowerEnabled,
-                    onCheckedChange = onPrimeTowerChange
-                )
             }
         }
     }
@@ -601,6 +750,7 @@ private fun Viewport3DCard(
                 }
             }
 
+            val machine = state.selectedMachineProfile
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -615,12 +765,14 @@ private fun Viewport3DCard(
                     mode = state.viewportMode,
                     gcodePreview = state.gcodePreview,
                     maxVisibleLayer = state.maxVisibleLayer,
+                    bedWidthMm = machine.bedWidthMm.toFloat(),
+                    bedDepthMm = machine.bedDepthMm.toFloat(),
                     modifier = Modifier.fillMaxSize()
                 )
             }
 
             Text(
-                text = "Drag to orbit • Pinch to zoom (256×256 mm Creator 5 bed)",
+                text = "Drag to orbit • Pinch to zoom (${machine.bedWidthMm.toInt()}×${machine.bedDepthMm.toInt()} mm ${machine.displayName} bed)",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -759,24 +911,27 @@ private fun TransformControlsCard(
             )
 
             // Move X & Y sliders
+            val machine = state.selectedMachineProfile
+            val rangeX = (machine.bedCenterX - 20f).coerceAtLeast(20f)
+            val rangeY = (machine.bedCenterY - 20f).coerceAtLeast(20f)
             Text(
-                "Move X: ${if (t.offsetX >= 0) "+" else ""}${t.offsetX.toInt()} mm (Center = 128 mm)",
+                "Move X: ${if (t.offsetX >= 0) "+" else ""}${t.offsetX.toInt()} mm (Center = ${machine.bedCenterX.toInt()} mm)",
                 style = MaterialTheme.typography.labelMedium
             )
             Slider(
-                value = t.offsetX,
+                value = t.offsetX.coerceIn(-rangeX, rangeX),
                 onValueChange = { onOffsetXChange(it.toInt().toFloat()) },
-                valueRange = -100f..100f
+                valueRange = -rangeX..rangeX
             )
 
             Text(
-                "Move Y: ${if (t.offsetY >= 0) "+" else ""}${t.offsetY.toInt()} mm (Center = 128 mm)",
+                "Move Y: ${if (t.offsetY >= 0) "+" else ""}${t.offsetY.toInt()} mm (Center = ${machine.bedCenterY.toInt()} mm)",
                 style = MaterialTheme.typography.labelMedium
             )
             Slider(
-                value = t.offsetY,
+                value = t.offsetY.coerceIn(-rangeY, rangeY),
                 onValueChange = { onOffsetYChange(it.toInt().toFloat()) },
-                valueRange = -100f..100f
+                valueRange = -rangeY..rangeY
             )
         }
     }

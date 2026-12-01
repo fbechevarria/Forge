@@ -8,15 +8,19 @@ import androidx.lifecycle.viewModelScope
 import com.forge.creator5.lan.Creator5Detail
 import com.forge.creator5.slicer.AdhesionMode
 import com.forge.creator5.slicer.BoundingBox
+import com.forge.creator5.slicer.BuiltInProfiles
 import com.forge.creator5.slicer.ForgeSlicerRunner
 import com.forge.creator5.slicer.GcodePreviewData
 import com.forge.creator5.slicer.GcodePreviewParser
+import com.forge.creator5.slicer.InfillPattern
+import com.forge.creator5.slicer.MachineProfile
 import com.forge.creator5.slicer.MaterialPreset
 import com.forge.creator5.slicer.MeshPart
 import com.forge.creator5.slicer.PartTransform
-import com.forge.creator5.slicer.QualityPreset
+import com.forge.creator5.slicer.PrintProfile
 import com.forge.creator5.slicer.SliceConfig
 import com.forge.creator5.slicer.SliceResult
+import com.forge.creator5.slicer.SlicerProfileStore
 import com.forge.creator5.slicer.StlUtils
 import com.forge.creator5.slicer.SupportMode
 import com.forge.creator5.slicer.SupportStructure
@@ -36,13 +40,13 @@ import java.util.zip.ZipInputStream
 data class SlicerUiState(
     val parts: List<MeshPart> = emptyList(),
     val transform: PartTransform = PartTransform(),
-    val quality: QualityPreset = QualityPreset.STANDARD,
-    val infillPercent: Int = 15,
-    val supportMode: SupportMode = SupportMode.NONE,
-    val supportStructure: SupportStructure = SupportStructure.NORMAL,
+    val machineProfiles: List<MachineProfile> = BuiltInProfiles.allMachines,
+    val selectedMachineProfile: MachineProfile = BuiltInProfiles.CREATOR_5,
+    val printProfiles: List<PrintProfile> = BuiltInProfiles.allPrintProfiles,
+    val selectedPrintProfileId: String = BuiltInProfiles.STANDARD.id,
+    val activePrintProfile: PrintProfile = BuiltInProfiles.STANDARD,
+    val isProfileModified: Boolean = false,
     val supportToolhead: Int? = null,
-    val adhesion: AdhesionMode = AdhesionMode.SKIRT,
-    val primeTowerEnabled: Boolean = true,
     val isImporting: Boolean = false,
     val isSlicing: Boolean = false,
     val sliceStage: String = "",
@@ -61,6 +65,7 @@ data class SlicerUiState(
 class SlicerViewModel(application: Application) : AndroidViewModel(application) {
 
     private val runner = ForgeSlicerRunner(application)
+    private val profileStore = SlicerProfileStore(application)
     private val workspaceDir = File(application.cacheDir, "forge_slicer_workspace").apply { mkdirs() }
 
     private val _uiState = MutableStateFlow(SlicerUiState())
@@ -69,8 +74,24 @@ class SlicerViewModel(application: Application) : AndroidViewModel(application) 
     private var sliceJob: Job? = null
     private var source3mfFile: File? = null
     private var source3mfEligibleForNative: Boolean = false
+    private var machineManuallySelected = false
 
     init {
+        val allPrint = profileStore.allPrintProfiles()
+        val savedPrintId = profileStore.getSelectedPrintProfileId()
+        val selectedPrint = allPrint.firstOrNull { it.id == savedPrintId } ?: BuiltInProfiles.STANDARD
+        val savedMachine = BuiltInProfiles.machineById(profileStore.getSelectedMachineId())
+        _uiState.update {
+            it.copy(
+                machineProfiles = BuiltInProfiles.allMachines,
+                selectedMachineProfile = savedMachine,
+                printProfiles = allPrint,
+                selectedPrintProfileId = selectedPrint.id,
+                activePrintProfile = selectedPrint,
+                isProfileModified = false
+            )
+        }
+
         viewModelScope.launch(Dispatchers.IO) {
             val res = runner.ensureInitialized()
             _uiState.update {
@@ -82,13 +103,122 @@ class SlicerViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun setQuality(q: QualityPreset) = _uiState.update { it.copy(quality = q, sliceResult = null, saveStatusMessage = null) }
-    fun setInfill(pct: Int) = _uiState.update { it.copy(infillPercent = pct.coerceIn(0, 100), sliceResult = null, saveStatusMessage = null) }
-    fun setSupportMode(m: SupportMode) = _uiState.update { it.copy(supportMode = m, sliceResult = null, saveStatusMessage = null) }
-    fun setSupportStructure(st: SupportStructure) = _uiState.update { it.copy(supportStructure = st, sliceResult = null, saveStatusMessage = null) }
+    private fun updateActivePrintProfile(transform: (PrintProfile) -> PrintProfile) {
+        _uiState.update { state ->
+            val updated = transform(state.activePrintProfile)
+            val baseline = state.printProfiles.firstOrNull { it.id == state.selectedPrintProfileId }
+            val modified = baseline == null || !updated.hasSameSettingsAs(baseline)
+            state.copy(
+                activePrintProfile = updated,
+                isProfileModified = modified,
+                sliceResult = null,
+                saveStatusMessage = null
+            )
+        }
+    }
+
+    fun selectMachineProfile(machineId: String, userInitiated: Boolean = true) {
+        val machine = BuiltInProfiles.machineById(machineId)
+        if (userInitiated) {
+            machineManuallySelected = true
+            profileStore.saveSelectedMachineId(machine.id)
+        }
+        _uiState.update { state ->
+            val changed = state.selectedMachineProfile.id != machine.id
+            val maxToolIdx = (machine.toolheadCount - 1).coerceAtLeast(0)
+            val remappedParts = state.parts.map { p ->
+                val clampedTool = p.toolhead.coerceIn(0, maxToolIdx)
+                if (clampedTool == p.toolhead) p else p.copy(toolhead = clampedTool)
+            }
+            val clampedSupportTool = state.supportToolhead?.coerceIn(0, maxToolIdx)
+            state.copy(
+                selectedMachineProfile = machine,
+                parts = remappedParts,
+                supportToolhead = clampedSupportTool,
+                sliceResult = if (changed) null else state.sliceResult,
+                gcodePreview = if (changed) null else state.gcodePreview,
+                viewportMode = if (changed) ViewportMode.MODEL_3D else state.viewportMode,
+                saveStatusMessage = if (changed) null else state.saveStatusMessage
+            )
+        }
+    }
+
+    fun syncPrinterProfile(detail: Creator5Detail?) {
+        if (detail == null || machineManuallySelected) return
+        val chamberFlag = if (detail.chamberTargetTemp > 0 || detail.model.contains("pro", ignoreCase = true)) 1 else 0
+        val detected = BuiltInProfiles.detectMachineProfile(detail.model, chamberFlag)
+        if (detected.id != _uiState.value.selectedMachineProfile.id) {
+            selectMachineProfile(detected.id, userInitiated = false)
+        }
+    }
+
+    fun selectPrintProfile(profileId: String) {
+        _uiState.update { state ->
+            val chosen = state.printProfiles.firstOrNull { it.id == profileId } ?: return@update state
+            profileStore.saveSelectedPrintProfileId(chosen.id)
+            state.copy(
+                selectedPrintProfileId = chosen.id,
+                activePrintProfile = chosen,
+                isProfileModified = false,
+                sliceResult = null,
+                saveStatusMessage = null
+            )
+        }
+    }
+
+    fun saveCustomPrintProfile(rawName: String) {
+        val trimmed = rawName.trim()
+        if (trimmed.isEmpty()) return
+        val state = _uiState.value
+        val newProfile = state.activePrintProfile.copy(
+            id = "custom_${System.currentTimeMillis()}",
+            name = trimmed,
+            isBuiltIn = false
+        )
+        val updatedCustom = profileStore.loadCustomPrintProfiles() + newProfile
+        profileStore.saveCustomPrintProfiles(updatedCustom)
+        profileStore.saveSelectedPrintProfileId(newProfile.id)
+        val all = BuiltInProfiles.allPrintProfiles + updatedCustom
+        _uiState.update {
+            it.copy(
+                printProfiles = all,
+                selectedPrintProfileId = newProfile.id,
+                activePrintProfile = newProfile,
+                isProfileModified = false,
+                saveStatusMessage = "Saved profile \"$trimmed\""
+            )
+        }
+    }
+
+    fun deleteCustomPrintProfile(profileId: String) {
+        val existingCustom = profileStore.loadCustomPrintProfiles()
+        val updatedCustom = existingCustom.filterNot { it.id == profileId }
+        if (updatedCustom.size == existingCustom.size) return
+        profileStore.saveCustomPrintProfiles(updatedCustom)
+        val all = BuiltInProfiles.allPrintProfiles + updatedCustom
+        _uiState.update { state ->
+            val wasSelected = state.selectedPrintProfileId == profileId
+            val fallback = if (wasSelected) BuiltInProfiles.STANDARD else state.activePrintProfile
+            val nextId = if (wasSelected) fallback.id else state.selectedPrintProfileId
+            if (wasSelected) {
+                profileStore.saveSelectedPrintProfileId(nextId)
+            }
+            state.copy(
+                printProfiles = all,
+                selectedPrintProfileId = nextId,
+                activePrintProfile = fallback,
+                isProfileModified = if (wasSelected) false else state.isProfileModified
+            )
+        }
+    }
+
+    fun setInfill(pct: Int) = updateActivePrintProfile { it.copy(infillPercent = pct.coerceIn(0, 100)) }
+    fun setInfillPattern(pattern: InfillPattern) = updateActivePrintProfile { it.copy(infillPattern = pattern) }
+    fun setSupportMode(m: SupportMode) = updateActivePrintProfile { it.copy(supportMode = m) }
+    fun setSupportStructure(st: SupportStructure) = updateActivePrintProfile { it.copy(supportStructure = st) }
     fun setSupportToolhead(t: Int?) = _uiState.update { it.copy(supportToolhead = t, sliceResult = null, saveStatusMessage = null) }
-    fun setAdhesion(a: AdhesionMode) = _uiState.update { it.copy(adhesion = a, sliceResult = null, saveStatusMessage = null) }
-    fun setPrimeTowerEnabled(enabled: Boolean) = _uiState.update { it.copy(primeTowerEnabled = enabled, sliceResult = null, saveStatusMessage = null) }
+    fun setAdhesion(a: AdhesionMode) = updateActivePrintProfile { it.copy(adhesion = a) }
+    fun setPrimeTowerEnabled(enabled: Boolean) = updateActivePrintProfile { it.copy(primeTowerEnabled = enabled) }
     fun setViewportMode(mode: ViewportMode) = _uiState.update { it.copy(viewportMode = mode) }
     fun setMaxVisibleLayer(layer: Int) = _uiState.update { it.copy(maxVisibleLayer = layer.coerceAtLeast(0)) }
 
@@ -118,8 +248,9 @@ class SlicerViewModel(application: Application) : AndroidViewModel(application) 
 
     fun setOffsetX(x: Float) {
         _uiState.update { s ->
+            val maxOffset = (s.selectedMachineProfile.bedCenterX - 10f).coerceAtLeast(20f)
             s.copy(
-                transform = s.transform.copy(offsetX = x.coerceIn(-115f, 115f)),
+                transform = s.transform.copy(offsetX = x.coerceIn(-maxOffset, maxOffset)),
                 sliceResult = null,
                 saveStatusMessage = null
             )
@@ -128,8 +259,9 @@ class SlicerViewModel(application: Application) : AndroidViewModel(application) 
 
     fun setOffsetY(y: Float) {
         _uiState.update { s ->
+            val maxOffset = (s.selectedMachineProfile.bedCenterY - 10f).coerceAtLeast(20f)
             s.copy(
-                transform = s.transform.copy(offsetY = y.coerceIn(-115f, 115f)),
+                transform = s.transform.copy(offsetY = y.coerceIn(-maxOffset, maxOffset)),
                 sliceResult = null,
                 saveStatusMessage = null
             )
@@ -142,8 +274,9 @@ class SlicerViewModel(application: Application) : AndroidViewModel(application) 
 
     fun assignToolhead(partId: String, toolhead: Int) {
         _uiState.update { state ->
+            val maxToolIdx = (state.selectedMachineProfile.toolheadCount - 1).coerceAtLeast(0)
             state.copy(
-                parts = state.parts.map { if (it.id == partId) it.copy(toolhead = toolhead.coerceIn(0, 3)) else it },
+                parts = state.parts.map { if (it.id == partId) it.copy(toolhead = toolhead.coerceIn(0, maxToolIdx)) else it },
                 sliceResult = null,
                 saveStatusMessage = null
             )
@@ -177,7 +310,8 @@ class SlicerViewModel(application: Application) : AndroidViewModel(application) 
     /** Ensures all parts are assigned to loaded toolhead slots when the printer reports matlStationInfo. */
     fun syncLoadedToolheads(detail: Creator5Detail?) {
         val slots = detail?.matlStationInfo?.slotInfos ?: return
-        val loadedTools = slots.filter { it.hasFilament }.map { (it.slotId - 1).coerceIn(0, 3) }.sorted()
+        val maxToolIdx = (_uiState.value.selectedMachineProfile.toolheadCount - 1).coerceAtLeast(0)
+        val loadedTools = slots.filter { it.hasFilament }.map { (it.slotId - 1).coerceIn(0, maxToolIdx) }.sorted()
         if (loadedTools.isEmpty()) return
 
         _uiState.update { state ->
@@ -214,7 +348,8 @@ class SlicerViewModel(application: Application) : AndroidViewModel(application) 
                             outFile.outputStream().use { input.copyTo(it) }
                         } ?: error("Unable to open .stl stream")
                         val summary = StlUtils.inspect(outFile)
-                        val nextTool = _uiState.value.parts.size % 4
+                        val toolCount = _uiState.value.selectedMachineProfile.toolheadCount.coerceAtLeast(1)
+                        val nextTool = _uiState.value.parts.size % toolCount
                         listOf(
                             MeshPart(
                                 id = UUID.randomUUID().toString(),
@@ -315,13 +450,14 @@ class SlicerViewModel(application: Application) : AndroidViewModel(application) 
                                             val outStl = File(extractDir, "${idx}_$entryName")
                                             outStl.outputStream().use { zip.copyTo(it) }
                                             val summary = StlUtils.inspect(outStl)
+                                            val toolCount = _uiState.value.selectedMachineProfile.toolheadCount.coerceAtLeast(1)
                                             extracted += MeshPart(
                                                 id = UUID.randomUUID().toString(),
                                                 name = entryName.substringBeforeLast('.'),
                                                 stlFile = outStl,
                                                 triangleCount = summary.triangleCount,
                                                 bounds = summary.bounds,
-                                                toolhead = idx % 4
+                                                toolhead = idx % toolCount
                                             )
                                             idx++
                                         }
@@ -374,13 +510,16 @@ class SlicerViewModel(application: Application) : AndroidViewModel(application) 
             return
         }
 
-        // Map loaded Creator 5 filaments from matlStationInfo (Slot 1..4 -> T0..T3)
+        val machine = s.selectedMachineProfile
+        val toolCount = machine.toolheadCount.coerceAtLeast(1)
+
+        // Map loaded filaments from matlStationInfo (Slot 1..N -> T0..T(N-1))
         val slots = printerDetail?.matlStationInfo?.slotInfos.orEmpty()
-        val materials = (0..3).associateWith { idx ->
+        val materials = (0 until toolCount).associateWith { idx ->
             val slot = slots.firstOrNull { it.slotId == idx + 1 }
             MaterialPreset.fromName(slot?.materialName)
         }
-        val colors = (0..3).associateWith { idx ->
+        val colors = (0 until toolCount).associateWith { idx ->
             val printerHex = slots
                 .firstOrNull { it.slotId == idx + 1 && it.hasFilament }
                 ?.materialColor
@@ -390,20 +529,16 @@ class SlicerViewModel(application: Application) : AndroidViewModel(application) 
                 ?.sourceColorHex
             ForgeSlicerRunner.normalizeHexColor(printerHex)
                 ?: ForgeSlicerRunner.normalizeHexColor(modelHex)
-                ?: ForgeSlicerRunner.DEFAULT_TOOLHEAD_COLORS[idx]
+                ?: ForgeSlicerRunner.DEFAULT_TOOLHEAD_COLORS[idx % ForgeSlicerRunner.DEFAULT_TOOLHEAD_COLORS.size]
         }
 
         val config = SliceConfig(
             parts = s.parts,
+            machineProfile = machine,
+            printProfile = s.activePrintProfile,
             toolheadMaterials = materials,
             toolheadColors = colors,
-            quality = s.quality,
-            infillPercent = s.infillPercent,
-            supportMode = s.supportMode,
-            supportStructure = s.supportStructure,
-            supportToolhead = s.supportToolhead,
-            adhesion = s.adhesion,
-            primeTowerEnabled = s.primeTowerEnabled
+            supportToolhead = s.supportToolhead
         )
 
         val baseName = s.parts.firstOrNull()?.name
@@ -428,7 +563,7 @@ class SlicerViewModel(application: Application) : AndroidViewModel(application) 
                 )
             }
 
-            // Bake Rotate / Scale / Move X-Y into temporary binary STLs centered on (128, 128)
+            // Bake Rotate / Scale / Move X-Y into temporary binary STLs centered on the machine bed
             // whenever slicing from STLs or falling back from a rotated multi-object .3mf.
             val bakedParts = if (native3mf == null || hasRotOrScale) {
                 withContext(Dispatchers.IO) {
@@ -444,9 +579,11 @@ class SlicerViewModel(application: Application) : AndroidViewModel(application) 
                     val pivotY = (combined.minY + combined.maxY) / 2f
                     val pivotZ = (combined.minZ + combined.maxZ) / 2f
                     val rotBounds = StlUtils.computeRotatedBounds(combined, s.transform)
-                    // Clamp X/Y offset so the sliced model stays safely inside the 256x256mm bed
-                    val maxOffX = (128f - rotBounds.sizeX / 2f - 2f).coerceAtLeast(0f)
-                    val maxOffY = (128f - rotBounds.sizeY / 2f - 2f).coerceAtLeast(0f)
+                    val halfW = machine.bedCenterX
+                    val halfD = machine.bedCenterY
+                    // Clamp X/Y offset so the sliced model stays safely inside the machine bed
+                    val maxOffX = (halfW - rotBounds.sizeX / 2f - 2f).coerceAtLeast(0f)
+                    val maxOffY = (halfD - rotBounds.sizeY / 2f - 2f).coerceAtLeast(0f)
                     val clampedTransform = s.transform.copy(
                         offsetX = s.transform.offsetX.coerceIn(-maxOffX, maxOffX),
                         offsetY = s.transform.offsetY.coerceIn(-maxOffY, maxOffY)
@@ -455,7 +592,7 @@ class SlicerViewModel(application: Application) : AndroidViewModel(application) 
 
                     s.parts.mapIndexed { idx, part ->
                         val bakedFile = File(bakeDir, "part_$idx.stl")
-                        // libslic3r uses literal 0..256 bed coordinates, so bed center is (128, 128).
+                        // libslic3r uses literal 0..bedWidth / 0..bedDepth coordinates.
                         val newBounds = StlUtils.writeTransformedBinaryStl(
                             inFile = part.stlFile,
                             outFile = bakedFile,
@@ -464,8 +601,8 @@ class SlicerViewModel(application: Application) : AndroidViewModel(application) 
                             pivotZ = pivotZ,
                             transform = clampedTransform,
                             dropMinZ = rotBounds.minZ,
-                            bedCenterX = 128f,
-                            bedCenterY = 128f
+                            bedCenterX = halfW,
+                            bedCenterY = halfD
                         )
                         part.copy(stlFile = bakedFile, bounds = newBounds)
                     }

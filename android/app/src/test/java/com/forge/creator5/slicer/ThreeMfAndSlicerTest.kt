@@ -1,6 +1,9 @@
 package com.forge.creator5.slicer
 
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -80,34 +83,49 @@ class ThreeMfAndSlicerTest {
     }
 
     @Test
-    fun buildCreator5Profile_generatesValid4ToolheadPrusaConfig() {
+    fun buildPrusaProfile_generatesValid4ToolheadPrusaConfig() {
         val partA = MeshPart("1", "Body", File("/tmp/body.stl"), 100, BoundingBox(0f, 0f, 0f, 20f, 20f, 10f), toolhead = 0)
         val partB = MeshPart("2", "Trim", File("/tmp/trim.stl"), 50, BoundingBox(0f, 0f, 10f, 20f, 20f, 12f), toolhead = 3)
 
         val config = SliceConfig(
             parts = listOf(partA, partB),
-            quality = QualityPreset.STANDARD,
-            infillPercent = 20,
-            supportMode = SupportMode.BUILDPLATE,
-            supportToolhead = 1,
-            adhesion = AdhesionMode.BRIM
+            machineProfile = BuiltInProfiles.CREATOR_5,
+            printProfile = BuiltInProfiles.STANDARD.copy(
+                infillPercent = 20,
+                supportMode = SupportMode.BUILDPLATE,
+                adhesion = AdhesionMode.BRIM
+            ),
+            supportToolhead = 1
         )
 
-        val profile = ForgeSlicerRunner.buildCreator5Profile(config)
+        val profile = ForgeSlicerRunner.buildPrusaProfile(config)
         assertEquals("0x0,256x0,256x256,0x256", profile.printerOptions["bed_shape"])
         assertEquals("256", profile.printerOptions["max_print_height"])
         assertEquals("klipper", profile.printerOptions["gcode_flavor"])
         assertEquals("1", profile.printerOptions["use_relative_e_distances"])
         assertEquals("0", profile.printerOptions["single_extruder_multi_material"])
-        assertTrue(profile.printerOptions["before_layer_gcode"].orEmpty().contains(";LAYER_CHANGE"))
-        assertTrue(profile.printerOptions["before_layer_gcode"].orEmpty().contains(";Z:[layer_z]"))
+        assertEquals("0", profile.printerOptions["single_extruder_multi_material_priming"])
+        assertEquals("", profile.printerOptions["before_layer_gcode"])
         assertTrue(profile.printerOptions["start_gcode"].orEmpty().contains("SET_PRESSURE_ADVANCE"))
         assertTrue(profile.printerOptions["end_gcode"].orEmpty().contains("M104 T3 S0"))
         assertEquals("T[next_extruder]", profile.printerOptions["toolchange_gcode"])
 
         assertEquals("0.2", profile.printOptions["layer_height"])
+        assertEquals("0.25", profile.printOptions["first_layer_height"])
+        assertEquals("2", profile.printOptions["perimeters"])
+        assertEquals("5", profile.printOptions["top_solid_layers"])
+        assertEquals("3", profile.printOptions["bottom_solid_layers"])
         assertEquals("20%", profile.printOptions["fill_density"])
         assertEquals("gyroid", profile.printOptions["fill_pattern"])
+        assertEquals("200", profile.printOptions["external_perimeter_speed"])
+        assertEquals("300", profile.printOptions["perimeter_speed"])
+        assertEquals("270", profile.printOptions["infill_speed"])
+        assertEquals("250", profile.printOptions["solid_infill_speed"])
+        assertEquals("10000", profile.printOptions["default_acceleration"])
+        assertEquals("500", profile.printOptions["first_layer_acceleration"])
+        assertEquals("1", profile.printOptions["only_retract_when_crossing_perimeters"])
+        assertEquals("emit_center", profile.printOptions["arc_fitting"])
+        assertEquals("1", profile.printOptions["ooze_prevention"])
         assertEquals("0", profile.printOptions["skirts"])
         assertEquals("6", profile.printOptions["brim_width"])
         assertEquals("1", profile.printOptions["support_material"])
@@ -117,31 +135,54 @@ class ThreeMfAndSlicerTest {
         assertEquals("2", profile.printOptions["support_material_extruder"])
         assertEquals("2", profile.printOptions["support_material_interface_extruder"])
         assertEquals("1", profile.printOptions["wipe_tower"])
+        assertEquals("28", profile.printOptions["wipe_tower_width"])
+        assertEquals("5", profile.printOptions["wipe_tower_brim_width"])
 
-        // Organic supports
-        val organicProfile = ForgeSlicerRunner.buildCreator5Profile(
-            config.copy(supportStructure = SupportStructure.TREE)
+        // Default PLA toolhead aligns with Orca Creator 5 preset
+        val plaTool = profile.toolheads[0]
+        assertEquals(210, plaTool.nozzleTemp)
+        assertEquals(220, plaTool.firstLayerNozzleTemp)
+        assertEquals(65, plaTool.bedTemp)
+        assertEquals(130, plaTool.idleTemp)
+        assertEquals(70, plaTool.fanSpeed)
+        assertEquals(18.0, plaTool.maxVolumetricSpeed, 0.001)
+
+        // Organic supports + custom infill pattern
+        val organicProfile = ForgeSlicerRunner.buildPrusaProfile(
+            config.copy(
+                printProfile = config.printProfile.copy(
+                    supportStructure = SupportStructure.TREE,
+                    infillPattern = InfillPattern.LIGHTNING
+                )
+            )
         )
         assertEquals("organic", organicProfile.printOptions["support_material_style"])
+        assertEquals("lightning", organicProfile.printOptions["fill_pattern"])
 
         // T2+T3 print with no explicit supportToolhead: defaults support to lowest toolhead (T2 -> 3)
         val t23Config = SliceConfig(
             parts = listOf(partA.copy(toolhead = 2), partB),
-            quality = QualityPreset.STANDARD,
-            infillPercent = 50,
-            supportMode = SupportMode.BUILDPLATE,
+            printProfile = BuiltInProfiles.STANDARD.copy(
+                infillPercent = 50,
+                supportMode = SupportMode.BUILDPLATE
+            ),
             supportToolhead = null
         )
         assertEquals(2, ForgeSlicerRunner.primaryToolhead(t23Config))
-        val t23Profile = ForgeSlicerRunner.buildCreator5Profile(t23Config)
+        val t23Profile = ForgeSlicerRunner.buildPrusaProfile(t23Config)
         assertEquals("3", t23Profile.printOptions["support_material_extruder"])
         assertEquals("3", t23Profile.printOptions["support_material_interface_extruder"])
 
         // Prime tower toggle OFF or single-toolhead disables wipe_tower
-        val noTower = ForgeSlicerRunner.buildCreator5Profile(config.copy(primeTowerEnabled = false))
+        val noTower = ForgeSlicerRunner.buildPrusaProfile(
+            config.copy(printProfile = config.printProfile.copy(primeTowerEnabled = false))
+        )
         assertEquals("0", noTower.printOptions["wipe_tower"])
-        val singleTool = ForgeSlicerRunner.buildCreator5Profile(
-            SliceConfig(parts = listOf(partA), primeTowerEnabled = true)
+        val singleTool = ForgeSlicerRunner.buildPrusaProfile(
+            SliceConfig(
+                parts = listOf(partA),
+                printProfile = BuiltInProfiles.STANDARD.copy(primeTowerEnabled = true)
+            )
         )
         assertEquals("0", singleTool.printOptions["wipe_tower"])
     }
@@ -625,14 +666,26 @@ class ThreeMfAndSlicerTest {
             val gcode = File(dir, "multicolor.gcode")
             gcode.writeText(
                 """
+                ; generated by  Slice Beam 0.3.0 on 2026-12-01 at 18:53:41 UTC
                 ;start_gcode
                 M140 S75
                 T0
                 ;LAYER_CHANGE
                 ;Z:0.20
                 G1 X10 Y10 E0.5
+                ;LAYER_CHANGE
+                ;Z:8.40
                 T2
                 G1 X20 Y10 E0.5
+                ; filament used [mm] = 1.00
+                ; estimated printing time (normal mode) = 3m 5s
+                ; prusaslicer_config = begin
+                ; filament_colour = #FFFFFF;#FFFFFF;#FFFFFF;#FFFFFF
+                ; perimeter_extrusion_width = 0.45
+                ; fuzzy_skin = none
+                ; ironing_type = top
+                ; gcode_label_objects = disabled
+                ; prusaslicer_config = end
                 """.trimIndent()
             )
             val part0 = MeshPart("1", "PartA", File(dir, "a.stl"), 10, BoundingBox(0f, 0f, 0f, 10f, 10f, 10f), toolhead = 0)
@@ -647,6 +700,7 @@ class ThreeMfAndSlicerTest {
             )
             val config = SliceConfig(
                 parts = listOf(part0, part2),
+                printProfile = BuiltInProfiles.STANDARD.copy(primeTowerEnabled = true),
                 toolheadMaterials = mapOf(
                     0 to MaterialPreset.PLA,
                     1 to MaterialPreset.PETG,
@@ -658,8 +712,7 @@ class ThreeMfAndSlicerTest {
                     1 to "#00FF00",
                     3 to "#1B1B1B"
                     // Slot 2 intentionally omitted to verify MeshPart.sourceColorHex fallback
-                ),
-                primeTowerEnabled = true
+                )
             )
             val byTool = listOf(0.409386, 0.0, 1.02353, 0.730367)
             val stats = SliceResult(
@@ -670,11 +723,17 @@ class ThreeMfAndSlicerTest {
                 filamentUsedMetersByTool = byTool
             )
 
-            ForgeSlicerRunner.postProcessCreator5Gcode(gcode, config, stats)
+            ForgeSlicerRunner.postProcessGcode(gcode, config, stats)
             val text = gcode.readText()
 
             assertTrue(text.contains("; estimated printing time (normal mode) = 0d 0h 3m 5s"))
             assertTrue(text.contains("; HEADER_BLOCK_START"))
+            assertTrue(text.contains("; generated by OrcaSlicer 2.5.2 on "))
+            assertFalse(text.contains("Slice Beam"))
+            assertFalse(text.contains("prusaslicer_config"))
+            assertTrue(text.contains("; filament_density: 1.24,1.27,1.24,1.04"))
+            assertTrue(text.contains("; max_z_height: 8.40"))
+            assertTrue(text.contains("; filament: 1,3,4"))
             assertTrue(text.contains("; EXECUTABLE_BLOCK_START"))
             assertTrue(text.contains("; filament_colour: #FF0000;#00FF00;#0000FF;#1B1B1B"))
             assertTrue(text.contains("; filament_type: PLA;PETG;PLA;ABS"))
@@ -689,12 +748,162 @@ class ThreeMfAndSlicerTest {
             assertTrue(execEndIdx >= 0 && cfgStartIdx > execEndIdx && cfgEndIdx > cfgStartIdx)
             assertTrue(text.contains("; filament_colour = #FF0000;#00FF00;#0000FF;#1B1B1B"))
             assertTrue(text.contains("; extruder_colour = #FF0000;#00FF00;#0000FF;#1B1B1B"))
+            assertTrue(text.contains("; filament_multi_colour = #FF0000;#00FF00;#0000FF;#1B1B1B"))
+            assertTrue(text.contains("; default_filament_colour = ;;;"))
             assertTrue(text.contains("; nozzle_diameter = 0.4,0.4,0.4,0.4"))
+            assertTrue(text.contains("; nozzle_temperature = 210,240,210,255"))
+            assertTrue(text.contains("; nozzle_temperature_initial_layer = 220,245,220,260"))
+            assertTrue(text.contains("; first_layer_temperature = 220"))
+            assertTrue(text.contains("; first_layer_bed_temperature = 65"))
+            assertTrue(text.contains("; perimeter_extrusion_width = 0.45"))
+            assertFalse(text.contains("; fuzzy_skin = none"))
+            assertFalse(text.contains("; ironing_type = top"))
+            assertFalse(text.contains("; filament_colour = #FFFFFF;#FFFFFF;#FFFFFF;#FFFFFF"))
+            assertTrue(text.contains("; ironing_type = no ironing"))
+            assertTrue(text.contains("; gcode_label_objects = 0"))
+            val widthIdx = text.indexOf("; perimeter_extrusion_width = 0.45")
+            assertTrue(widthIdx > cfgStartIdx && widthIdx < cfgEndIdx)
             assertTrue(text.contains("; single_extruder_multi_material = 0"))
             assertTrue(text.contains("; printable_area = 0x0,256x0,256x256,0x256"))
+            assertTrue(text.contains("; bed_shape = 0x0,256x0,256x256,0x256"))
             assertTrue(text.contains("; enable_prime_tower = 1"))
+            assertTrue(text.contains("; forge_slicer = Forge Mobile Slicer"))
+            assertTrue(text.contains("; total filament change = 1"))
+            assertTrue(text.contains("; total layers count = 42"))
+
+            val mmLine = "; filament used [mm] = 409.39, 0.00, 1023.53, 730.37"
+            val firstMmIdx = text.indexOf(mmLine)
+            val lastMmIdx = text.lastIndexOf(mmLine)
+            assertTrue(firstMmIdx > cfgEndIdx && firstMmIdx == lastMmIdx)
+            assertFalse(text.contains("; filament used [mm] = 1.00"))
         } finally {
             dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun buildPrusaProfile_creator5ProEnablesChamberHeaterAndFilterFanForAbsAndPaCf() {
+        val part = MeshPart("1", "Bracket", File("/tmp/bracket.stl"), 200, BoundingBox(0f, 0f, 0f, 30f, 30f, 15f), toolhead = 0)
+        val materials = mapOf(0 to MaterialPreset.PA_CF)
+
+        val proProfile = ForgeSlicerRunner.buildPrusaProfile(
+            SliceConfig(
+                parts = listOf(part),
+                machineProfile = BuiltInProfiles.CREATOR_5_PRO,
+                printProfile = BuiltInProfiles.STRONG,
+                toolheadMaterials = materials
+            )
+        )
+        assertEquals("30000", proProfile.printerOptions["machine_max_acceleration_x"])
+        assertTrue(proProfile.printerOptions["start_gcode"].orEmpty().contains("M141 S60"))
+        assertTrue(proProfile.printerOptions["start_gcode"].orEmpty().contains("M191 S60"))
+        assertTrue(proProfile.printerOptions["start_gcode"].orEmpty().contains("M106 P3 S200"))
+        assertTrue(proProfile.printerOptions["end_gcode"].orEmpty().contains("M141 S0"))
+        assertTrue(proProfile.printerOptions["end_gcode"].orEmpty().contains("M106 P3 S0"))
+        assertEquals(60, proProfile.toolheads[0].chamberTemp)
+        assertEquals(285, proProfile.toolheads[0].nozzleTemp)
+
+        val stdProfile = ForgeSlicerRunner.buildPrusaProfile(
+            SliceConfig(
+                parts = listOf(part),
+                machineProfile = BuiltInProfiles.CREATOR_5,
+                printProfile = BuiltInProfiles.STRONG,
+                toolheadMaterials = materials
+            )
+        )
+        assertEquals("30000", stdProfile.printerOptions["machine_max_acceleration_x"])
+        assertTrue(stdProfile.printerOptions["start_gcode"].orEmpty().contains("M191 S0"))
+        assertTrue(stdProfile.printerOptions["start_gcode"].orEmpty().contains("M106 P3 S0"))
+        assertFalse(stdProfile.printerOptions["start_gcode"].orEmpty().contains("M141"))
+        assertEquals(0, stdProfile.toolheads[0].chamberTemp)
+    }
+
+    @Test
+    fun buildPrusaProfile_supportsGenericSingleExtruderMachineProfile() {
+        val genericMachine = MachineProfile(
+            id = "klipper_220",
+            displayName = "Klipper 220",
+            modelName = "Generic Klipper 220",
+            bedWidthMm = 220.0,
+            bedDepthMm = 220.0,
+            bedHeightMm = 250.0,
+            toolheadCount = 1,
+            multiMaterialMode = MultiMaterialMode.SINGLE_EXTRUDER,
+            postProcessMode = GcodePostProcessMode.PRUSA_STANDARD,
+            isBuiltIn = false
+        )
+        val part = MeshPart("1", "Cube", File("/tmp/cube.stl"), 12, BoundingBox(0f, 0f, 0f, 20f, 20f, 20f), toolhead = 0)
+        val cfg = SliceConfig(
+            parts = listOf(part),
+            machineProfile = genericMachine,
+            printProfile = BuiltInProfiles.STANDARD.copy(primeTowerEnabled = true)
+        )
+        val profile = ForgeSlicerRunner.buildPrusaProfile(cfg)
+        assertEquals("0x0,220x0,220x220,0x220", profile.printerOptions["bed_shape"])
+        assertEquals("250", profile.printerOptions["max_print_height"])
+        assertEquals(1, profile.toolheads.size)
+        assertEquals("0", profile.printOptions["wipe_tower"])
+        assertEquals("", profile.printerOptions["toolchange_gcode"])
+        assertFalse(profile.printerOptions["start_gcode"].orEmpty().contains("M106 P101"))
+
+        val dir = Files.createTempDirectory("forge_std_gcode").toFile()
+        try {
+            val gcode = File(dir, "plain.gcode")
+            val raw = "G90\nG1 X10 Y10 E1.0\n"
+            gcode.writeText(raw)
+            ForgeSlicerRunner.postProcessGcode(gcode, cfg, SliceResult(gcode, 30, 0.2, 5))
+            assertEquals(raw, gcode.readText())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun builtInProfiles_detectsCreator5VsCreator5ProAndRoundTripsPrintProfileJson() {
+        assertEquals(BuiltInProfiles.CREATOR_5.id, BuiltInProfiles.detectMachineProfile("Creator 5", 0).id)
+        assertEquals(BuiltInProfiles.CREATOR_5_PRO.id, BuiltInProfiles.detectMachineProfile("Creator 5 Pro", 0).id)
+        assertEquals(BuiltInProfiles.CREATOR_5_PRO.id, BuiltInProfiles.detectMachineProfile("Creator 5", 1).id)
+        assertEquals(MaterialPreset.PA_CF, MaterialPreset.fromName("PA-CF"))
+        assertEquals(MaterialPreset.ASA, MaterialPreset.fromName("ASA"))
+
+        val custom = BuiltInProfiles.STANDARD.copy(
+            id = "custom_1",
+            name = "My Fast PETG",
+            infillPercent = 30,
+            infillPattern = InfillPattern.GRID,
+            supportMode = SupportMode.EVERYWHERE,
+            supportStructure = SupportStructure.TREE,
+            adhesion = AdhesionMode.BRIM,
+            isBuiltIn = false
+        )
+        val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+        val encoded = json.encodeToString(custom)
+        val decoded = json.decodeFromString<PrintProfile>(encoded)
+        assertEquals(custom, decoded)
+        assertTrue(decoded.hasSameSettingsAs(custom.copy(id = "other", name = "Other")))
+        assertFalse(decoded.hasSameSettingsAs(BuiltInProfiles.STANDARD))
+    }
+
+    @Test
+    fun gcodePreviewParser_supportsMoreThanFourToolheads() {
+        val sample = """
+            M83
+            ;LAYER_CHANGE
+            ;Z:0.20
+            T0
+            G1 X10 Y10 Z0.2 E0.5
+            T5
+            G1 X20 Y10 Z0.2 E0.5
+        """.trimIndent()
+        val tempFile = Files.createTempFile("forge_multitool_", ".gcode").toFile()
+        try {
+            tempFile.writeText(sample)
+            val preview = GcodePreviewParser.parse(tempFile)
+            assertEquals(1, preview.layers.size)
+            assertTrue(preview.layers[0].segmentsByTool.containsKey(0))
+            assertTrue(preview.layers[0].segmentsByTool.containsKey(5))
+        } finally {
+            tempFile.delete()
         }
     }
 }
