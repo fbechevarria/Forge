@@ -1053,12 +1053,17 @@ class ThreeMfAndSlicerTest {
         val outDir = Files.createTempDirectory("forge_neg_filter_test").toFile()
         try {
             val parts = ThreeMfImporter.import3mf(zipBytes.inputStream(), outDir)
-            assertEquals(2, parts.size)
+            assertEquals(3, parts.size)
             assertEquals("Body", parts[0].name)
+            assertFalse(parts[0].isNegativePart)
             assertNull(parts[0].sourcePaintExtruder)
             assertEquals("Body (Color 2)", parts[1].name)
+            assertFalse(parts[1].isNegativePart)
             assertEquals(1, parts[1].toolhead)
             assertEquals(2, parts[1].sourcePaintExtruder)
+            assertEquals("HoleCut", parts[2].name)
+            assertTrue(parts[2].isNegativePart)
+            assertNull(parts[2].sourceColorHex)
         } finally {
             outDir.deleteRecursively()
         }
@@ -1109,6 +1114,47 @@ class ThreeMfAndSlicerTest {
             }
         } finally {
             dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun gcodePreviewParser_tessellatesG2G3ArcsSkipsCustomPurgeAndPreservesWalls() {
+        val sample = """
+            M83
+            T0
+            ;TYPE:Custom
+            G1 X256 Y0 Z0.2 F6000
+            G1 X216 E10 F300
+            ;LAYER_CHANGE
+            ;Z:0.25
+            ;TYPE:External perimeter
+            G0 X120 Y120 Z0.25
+            G3 X110 Y130 I-10 J0 E1.2
+            G2 X120 Y140 I10 J0 E1.2
+            ;TYPE:Internal infill
+            G1 X112 Y122 E0.2
+            G1 X118 Y122 E0.2
+            G1 X112 Y124 E0.2
+            G1 X118 Y124 E0.2
+        """.trimIndent()
+
+        val tempFile = Files.createTempFile("forge_arc_preview_", ".gcode").toFile()
+        try {
+            tempFile.writeText(sample)
+            val preview = GcodePreviewParser.parse(tempFile, maxTotalSegments = 3)
+            assertEquals(1, preview.layers.size)
+            val layer = preview.layers[0]
+            assertEquals(0.25f, layer.zHeight, 0.001f)
+            val segs = layer.segmentsByTool[0]!!
+            // Two 90-degree radius-10mm arcs (~15.7mm each) tessellate into ~35 segments each,
+            // and wall moves are 100% preserved even with maxTotalSegments = 3
+            assertTrue(segs.size / 6 > 40)
+            // Custom purge line at Y=0 must be excluded
+            for (i in segs.indices step 6) {
+                assertTrue(segs[i + 1] > 100f)
+            }
+        } finally {
+            tempFile.delete()
         }
     }
 }

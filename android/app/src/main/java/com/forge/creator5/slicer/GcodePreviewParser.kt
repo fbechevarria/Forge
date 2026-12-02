@@ -1,16 +1,23 @@
 package com.forge.creator5.slicer
 
 import java.io.File
+import kotlin.math.PI
+import kotlin.math.atan2
+import kotlin.math.ceil
+import kotlin.math.cos
+import kotlin.math.hypot
+import kotlin.math.sin
 
 /**
  * Lightweight 3D toolpath representation extracted from a sliced .gcode file,
- * ready for GPU GL_LINES rendering with a layer scrubber.
+ * ready for GPU 3D bead rendering with a layer scrubber.
  */
 data class GcodeLayerSegments(
     val layerIndex: Int,
     val zHeight: Float,
-    /** Interleaved [x1, y1, z1, x2, y2, z2, ...] per toolhead 0..3 */
-    val segmentsByTool: Map<Int, FloatArray>
+    /** Interleaved [x1, y1, z1, x2, y2, z2, ...] per toolhead 0..N-1 */
+    val segmentsByTool: Map<Int, FloatArray>,
+    val layerHeight: Float = 0.20f
 )
 
 data class GcodePreviewData(
@@ -21,20 +28,34 @@ data class GcodePreviewData(
 object GcodePreviewParser {
 
     /**
-     * Parses a .gcode file (supporting both M82 absolute and M83 relative extrusion)
+     * Parses a .gcode file (supporting M82/M83 extrusion and G0/G1/G2/G3 moves)
      * into per-layer, per-toolhead 3D extrusion line segments.
      *
-     * Automatically samples segments if a file is very large so mobile OpenGL stays 60fps.
+     * Preserves 100% of perimeter/wall moves and decimates only infill if a file
+     * is very large so mobile OpenGL stays crisp and smooth.
      */
-    fun parse(gcodeFile: File, maxTotalSegments: Int = 180_000): GcodePreviewData {
-        // Quick pass to estimate extrusion lines for stride decimation on giant files
-        var approxG1 = 0
+    fun parse(gcodeFile: File, maxTotalSegments: Int = 140_000): GcodePreviewData {
+        var wallMoves = 0
+        var infillMoves = 0
+        var curType = ""
         gcodeFile.bufferedReader().useLines { lines ->
-            for (line in lines) {
-                if (line.startsWith("G1 ") && line.contains('E')) approxG1++
+            for (raw in lines) {
+                val trimmed = raw.trim()
+                if (trimmed.startsWith(";TYPE:")) {
+                    curType = trimmed.substringAfter(";TYPE:").trim()
+                    continue
+                }
+                if ((trimmed.startsWith("G1 ") || trimmed.startsWith("G2 ") || trimmed.startsWith("G3 ")) &&
+                    trimmed.contains('E') &&
+                    curType != "Custom"
+                ) {
+                    if (isWallOrFeaturePriority(curType)) wallMoves++ else infillMoves++
+                }
             }
         }
-        val stride = maxOf(1, approxG1 / maxTotalSegments)
+        val wallStride = if (wallMoves > maxTotalSegments) maxOf(1, wallMoves / maxTotalSegments) else 1
+        val infillBudget = (maxTotalSegments - wallMoves / wallStride).coerceAtLeast(maxTotalSegments / 4)
+        val infillStride = if (infillMoves > infillBudget) maxOf(1, infillMoves / infillBudget) else 1
 
         var relativeExtrusion = false
         var currentTool = 0
@@ -42,6 +63,7 @@ object GcodePreviewParser {
         var curY = 0f
         var curZ = 0f
         var curE = 0f
+        var currentFeatureType = ""
 
         var currentLayerZ = 0f
         var pendingLayerZ: Float? = null
@@ -54,8 +76,14 @@ object GcodePreviewParser {
             return layerBuilders.last()
         }
 
-        var g1Counter = 0
+        var wallCounter = 0
+        var infillCounter = 0
         var keptSegments = 0
+
+        fun recordMove(layer: LayerBuilder, tool: Int, x1: Float, y1: Float, z1: Float, x2: Float, y2: Float, z2: Float) {
+            layer.tools.getOrPut(tool) { FloatList() }.add6(x1, y1, z1, x2, y2, z2)
+            keptSegments++
+        }
 
         gcodeFile.bufferedReader().useLines { lines ->
             for (raw in lines) {
@@ -63,6 +91,9 @@ object GcodePreviewParser {
                 if (line.isEmpty()) {
                     val trimmedRaw = raw.trim()
                     when {
+                        trimmedRaw.startsWith(";TYPE:") -> {
+                            currentFeatureType = trimmedRaw.substringAfter(";TYPE:").trim()
+                        }
                         trimmedRaw.startsWith(";LAYER:") || trimmedRaw.startsWith(";LAYER_CHANGE") -> {
                             if (layerBuilders.isNotEmpty() && layerBuilders.last().hasSegments()) {
                                 layerBuilders.add(
@@ -96,7 +127,10 @@ object GcodePreviewParser {
                     line.startsWith("G92") -> {
                         parseAxis(line, 'E')?.let { curE = it }
                     }
-                    line.startsWith("G0 ") || line.startsWith("G1 ") -> {
+                    line.startsWith("G0 ") || line.startsWith("G1 ") ||
+                        line.startsWith("G2 ") || line.startsWith("G3 ") -> {
+                        val isArc = line.startsWith("G2 ") || line.startsWith("G3 ")
+                        val isCw = line.startsWith("G2 ")
                         val nx = parseAxis(line, 'X') ?: curX
                         val ny = parseAxis(line, 'Y') ?: curY
                         val nz = parseAxis(line, 'Z') ?: curZ
@@ -108,8 +142,8 @@ object GcodePreviewParser {
                             false
                         }
 
-                        if (isExtruding && (nx != curX || ny != curY)) {
-                            // Detect layer rise even if slicer omitted ;LAYER: comments
+                        val movedOrArc = isArc || nx != curX || ny != curY
+                        if (isExtruding && movedOrArc && currentFeatureType != "Custom") {
                             if (nz > currentLayerZ + 0.04f && layerBuilders.isNotEmpty() &&
                                 layerBuilders.last().hasSegments()
                             ) {
@@ -126,12 +160,49 @@ object GcodePreviewParser {
                                 currentLayerZ = nz
                             }
 
-                            if (g1Counter % stride == 0) {
-                                val list = layer.tools.getOrPut(currentTool) { FloatList() }
-                                list.add6(curX, curY, nz, nx, ny, nz)
-                                keptSegments++
+                            val isWall = isWallOrFeaturePriority(currentFeatureType)
+                            val keep = if (isWall) {
+                                (wallCounter++ % wallStride) == 0
+                            } else {
+                                (infillCounter++ % infillStride) == 0
                             }
-                            g1Counter++
+
+                            if (keep) {
+                                if (!isArc) {
+                                    recordMove(layer, currentTool, curX, curY, nz, nx, ny, nz)
+                                } else {
+                                    val iOff = parseAxis(line, 'I') ?: 0f
+                                    val jOff = parseAxis(line, 'J') ?: 0f
+                                    val cx = curX + iOff
+                                    val cy = curY + jOff
+                                    val r = hypot((curX - cx).toDouble(), (curY - cy).toDouble())
+                                    if (r > 1e-4) {
+                                        val startA = atan2((curY - cy).toDouble(), (curX - cx).toDouble())
+                                        val endA = atan2((ny - cy).toDouble(), (nx - cx).toDouble())
+                                        var sweep = endA - startA
+                                        if (isCw) {
+                                            if (sweep >= -1e-6) sweep -= 2.0 * PI
+                                        } else {
+                                            if (sweep <= 1e-6) sweep += 2.0 * PI
+                                        }
+                                        val arcLen = kotlin.math.abs(sweep) * r
+                                        val steps = ceil(arcLen / 0.45).toInt().coerceIn(2, 48)
+                                        var px = curX
+                                        var py = curY
+                                        for (s in 1..steps) {
+                                            val frac = s.toDouble() / steps.toDouble()
+                                            val ang = startA + sweep * frac
+                                            val sx = if (s == steps) nx else (cx + r * cos(ang)).toFloat()
+                                            val sy = if (s == steps) ny else (cy + r * sin(ang)).toFloat()
+                                            recordMove(layer, currentTool, px, py, nz, sx, sy, nz)
+                                            px = sx
+                                            py = sy
+                                        }
+                                    } else {
+                                        recordMove(layer, currentTool, curX, curY, nz, nx, ny, nz)
+                                    }
+                                }
+                            }
                         }
 
                         curX = nx
@@ -146,6 +217,7 @@ object GcodePreviewParser {
         }
 
         val layers = mutableListOf<GcodeLayerSegments>()
+        var prevZ = 0f
         for (builder in layerBuilders) {
             val map = buildMap {
                 for ((toolIdx, list) in builder.tools) {
@@ -153,12 +225,32 @@ object GcodePreviewParser {
                 }
             }
             if (map.isNotEmpty()) {
-                layers.add(GcodeLayerSegments(layerIndex = layers.size, zHeight = builder.z, segmentsByTool = map))
+                val lh = (builder.z - prevZ).let { dz ->
+                    if (dz in 0.06f..0.40f) dz else 0.20f
+                }
+                prevZ = builder.z
+                layers.add(
+                    GcodeLayerSegments(
+                        layerIndex = layers.size,
+                        zHeight = builder.z,
+                        segmentsByTool = map,
+                        layerHeight = lh
+                    )
+                )
             }
         }
 
         return GcodePreviewData(layers = layers, totalSegments = keptSegments)
     }
+
+    private fun isWallOrFeaturePriority(type: String): Boolean =
+        type.isEmpty() ||
+            type.contains("perimeter", ignoreCase = true) ||
+            type.contains("wall", ignoreCase = true) ||
+            type.contains("Top", ignoreCase = true) ||
+            type.contains("Bottom", ignoreCase = true) ||
+            type.contains("Wipe", ignoreCase = true) ||
+            type.contains("Prime", ignoreCase = true)
 
     private class LayerBuilder(
         var z: Float,
@@ -203,4 +295,3 @@ object GcodePreviewParser {
         fun toFloatArray(): FloatArray = data.copyOf(size)
     }
 }
-

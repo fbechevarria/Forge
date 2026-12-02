@@ -1,7 +1,11 @@
 package com.forge.creator5.ui
 
 import android.annotation.SuppressLint
+import android.content.ActivityNotFoundException
+import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
+import android.net.Uri
 import android.util.Base64
 import android.view.View
 import android.webkit.CookieManager
@@ -22,6 +26,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
+import androidx.compose.material.icons.filled.OpenInBrowser
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -56,8 +61,32 @@ import java.util.concurrent.TimeUnit
 
 private const val URL_PRINTABLES = "https://www.printables.com/model"
 private const val URL_MAKERWORLD = "https://makerworld.com/en"
-private const val CHROME_MOBILE_UA =
-    "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+
+private fun buildChromeLikeUserAgent(context: Context): String =
+    runCatching {
+        WebSettings.getDefaultUserAgent(context)
+            .replace("; wv)", ")")
+            .replace("Version/4.0 ", "")
+    }.getOrDefault(
+        "Mozilla/5.0 (Linux; Android 15; Pixel) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Mobile Safari/537.36"
+    )
+
+private fun openInChrome(context: Context, url: String) {
+    val uri = Uri.parse(url)
+    val chromeIntent = Intent(Intent.ACTION_VIEW, uri).apply {
+        setPackage("com.android.chrome")
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+    try {
+        context.startActivity(chromeIntent)
+    } catch (_: ActivityNotFoundException) {
+        runCatching {
+            context.startActivity(
+                Intent(Intent.ACTION_VIEW, uri).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
+            )
+        }
+    }
+}
 
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
@@ -122,13 +151,14 @@ fun ModelBrowserScreen(
             downloadStatus = "Downloading $guessedName..."
             // Read WebView.url on the Main thread before switching to Dispatchers.IO
             val refererUrl = webViewRef?.url
+            val effectiveUa = userAgent?.takeIf { it.isNotBlank() } ?: buildChromeLikeUserAgent(context)
 
             val result = withContext(Dispatchers.IO) {
                 runCatching {
                     val cookies = CookieManager.getInstance().getCookie(url)
                     val reqBuilder = Request.Builder().url(url)
                     if (!cookies.isNullOrBlank()) reqBuilder.header("Cookie", cookies)
-                    reqBuilder.header("User-Agent", CHROME_MOBILE_UA)
+                    reqBuilder.header("User-Agent", effectiveUa)
                     if (!refererUrl.isNullOrBlank()) reqBuilder.header("Referer", refererUrl)
 
                     httpClient.newCall(reqBuilder.build()).execute().use { resp ->
@@ -213,6 +243,15 @@ fun ModelBrowserScreen(
                 IconButton(onClick = { webViewRef?.reload() }) {
                     Icon(Icons.Default.Refresh, contentDescription = "Reload")
                 }
+                IconButton(
+                    onClick = {
+                        val targetUrl = webViewRef?.url?.takeIf { it.startsWith("http") }
+                            ?: if (selectedSite == 0) URL_PRINTABLES else URL_MAKERWORLD
+                        openInChrome(context, targetUrl)
+                    }
+                ) {
+                    Icon(Icons.Default.OpenInBrowser, contentDescription = "Open in Chrome")
+                }
             }
         }
 
@@ -272,7 +311,7 @@ fun ModelBrowserScreen(
                             useWideViewPort = true
                             loadWithOverviewMode = true
                             mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
-                            userAgentString = CHROME_MOBILE_UA
+                            userAgentString = buildChromeLikeUserAgent(ctx)
                         }
 
                         CookieManager.getInstance().setAcceptCookie(true)

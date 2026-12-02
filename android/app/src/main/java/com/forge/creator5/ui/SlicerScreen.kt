@@ -417,11 +417,22 @@ private fun MeshPartCard(
                                     .border(1.dp, Color.White.copy(alpha = 0.6f), CircleShape)
                             )
                         }
-                        Text(part.name, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(part.name, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+                        if (part.isNegativePart) {
+                            Text(
+                                text = "Negative",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Color(0xFFFCA5A5),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(Color(0xFF7F1D1D).copy(alpha = 0.55f))
+                                    .padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
                     }
                     Text(
                         "${"%.1f".format(part.bounds.sizeX)}×${"%.1f".format(part.bounds.sizeY)}×${"%.1f".format(part.bounds.sizeZ)} mm • ${part.triangleCount} tris" +
-                            (part.sourceColorHex?.let { " • 3MF $it" } ?: ""),
+                            (if (part.isNegativePart) " • Cutout volume" else part.sourceColorHex?.let { " • 3MF $it" } ?: ""),
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -439,7 +450,7 @@ private fun MeshPartCard(
                 )
             }
 
-            if (toolheadCount > 1) {
+            if (toolheadCount > 1 && !part.isNegativePart) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     for (t in 0 until toolheadCount) {
                         val isLoaded = t in loadedToolheads

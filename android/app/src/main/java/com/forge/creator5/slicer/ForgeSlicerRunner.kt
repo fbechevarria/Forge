@@ -174,7 +174,8 @@ class ForgeSlicerRunner(private val context: Context) {
          */
         fun primaryToolhead(config: SliceConfig): Int {
             val maxToolIdx = (config.machineProfile.toolheadCount - 1).coerceAtLeast(0)
-            return config.parts.minOfOrNull { it.toolhead.coerceIn(0, maxToolIdx) } ?: 0
+            val printable = config.parts.filterNot { it.isNegativePart }.ifEmpty { config.parts }
+            return printable.minOfOrNull { it.toolhead.coerceIn(0, maxToolIdx) } ?: 0
         }
 
         /**
@@ -189,8 +190,9 @@ class ForgeSlicerRunner(private val context: Context) {
             val p = config.printProfile
             val toolCount = m.toolheadCount.coerceAtLeast(1)
             val maxToolIdx = toolCount - 1
+            val printableParts = config.parts.filterNot { it.isNegativePart }.ifEmpty { config.parts }
 
-            val activeMaterials = config.parts.map {
+            val activeMaterials = printableParts.map {
                 config.toolheadMaterials[it.toolhead.coerceIn(0, maxToolIdx)] ?: MaterialPreset.PLA
             }
             val bedTemp = activeMaterials.maxOf { it.bedTemp }.coerceAtMost(m.maxBedTemp)
@@ -204,7 +206,7 @@ class ForgeSlicerRunner(private val context: Context) {
             val primaryTool = primaryToolhead(config)
             val supportTool = (config.supportToolhead ?: primaryTool).coerceIn(0, maxToolIdx)
             val usedToolheads = buildSet {
-                config.parts.forEach { add(it.toolhead.coerceIn(0, maxToolIdx)) }
+                printableParts.forEach { add(it.toolhead.coerceIn(0, maxToolIdx)) }
                 if (p.supportMode != SupportMode.NONE) add(supportTool)
             }
             val enablePrimeTower = p.primeTowerEnabled && toolCount > 1 && usedToolheads.size > 1
@@ -415,7 +417,8 @@ class ForgeSlicerRunner(private val context: Context) {
             }
 
             val modelSettings = buildString {
-                val primary = parts.minOfOrNull { it.toolhead.coerceIn(0, maxToolIdx) } ?: 0
+                val printable = parts.filterNot { it.isNegativePart }.ifEmpty { parts }
+                val primary = printable.minOfOrNull { it.toolhead.coerceIn(0, maxToolIdx) } ?: 0
                 append("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
                 append("<config>\n")
                 append("  <object id=\"1000\">\n")
@@ -425,7 +428,8 @@ class ForgeSlicerRunner(private val context: Context) {
                     val partId = i + 1
                     val safeName = escapeXmlAttr(part.name.ifBlank { "part_$partId" })
                     val extruder1Based = part.toolhead.coerceIn(0, maxToolIdx) + 1
-                    append("    <part id=\"$partId\" subtype=\"normal_part\">\n")
+                    val subtype = if (part.isNegativePart) "negative_part" else "normal_part"
+                    append("    <part id=\"$partId\" subtype=\"$subtype\">\n")
                     append("      <metadata key=\"name\" value=\"$safeName\"/>\n")
                     append("      <metadata key=\"extruder\" value=\"$extruder1Based\"/>\n")
                     append("    </part>\n")
@@ -1161,7 +1165,7 @@ class ForgeSlicerRunner(private val context: Context) {
         uiParts: List<MeshPart>,
         maxToolheads: Int
     ) {
-        val modelUiParts = uiParts.filterNot { it.isPaintedInlay }
+        val modelUiParts = uiParts.filterNot { it.isPaintedInlay || it.isNegativePart }
         if (modelUiParts.isEmpty()) return
         val maxToolIdx = (maxToolheads - 1).coerceAtLeast(0)
 

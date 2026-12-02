@@ -188,6 +188,7 @@ private class BuildPlateRenderer : GLSurfaceView.Renderer {
     private val mvpMatrix = FloatArray(16)
     private val modelMatrix = FloatArray(16)
     private val rotationMatrix = FloatArray(16)
+    private val identityMatrix = FloatArray(16).apply { Matrix.setIdentityM(this, 0) }
     private val modelMvpMatrix = FloatArray(16)
 
     private class GpuMesh(
@@ -197,10 +198,15 @@ private class BuildPlateRenderer : GLSurfaceView.Renderer {
         var toolhead: Int
     )
 
+    private class GpuBeadMesh(
+        val buffer: FloatBuffer,
+        val vertexCount: Int
+    )
+
     private class GpuLayer(
         val layerIndex: Int,
         val zHeight: Float,
-        val byTool: Map<Int, FloatBuffer>
+        val byTool: Map<Int, GpuBeadMesh>
     )
 
     fun orbitBy(dAzimuth: Float, dElevation: Float) {
@@ -243,18 +249,19 @@ private class BuildPlateRenderer : GLSurfaceView.Renderer {
             )
         }.ifEmpty { defaultToolColors() }
 
-        val sig = parts.joinToString("|") { "${it.id}:${it.stlFile.absolutePath}:${it.stlFile.length()}" }
+        val renderableParts = parts.filterNot { it.isNegativePart }
+        val sig = renderableParts.joinToString("|") { "${it.id}:${it.stlFile.absolutePath}:${it.stlFile.length()}" }
         if (sig != meshSignature) {
             meshSignature = sig
-            combinedRawBounds = if (parts.isEmpty()) null else BoundingBox(
-                minX = parts.minOf { it.bounds.minX },
-                minY = parts.minOf { it.bounds.minY },
-                minZ = parts.minOf { it.bounds.minZ },
-                maxX = parts.maxOf { it.bounds.maxX },
-                maxY = parts.maxOf { it.bounds.maxY },
-                maxZ = parts.maxOf { it.bounds.maxZ }
+            combinedRawBounds = if (renderableParts.isEmpty()) null else BoundingBox(
+                minX = renderableParts.minOf { it.bounds.minX },
+                minY = renderableParts.minOf { it.bounds.minY },
+                minZ = renderableParts.minOf { it.bounds.minZ },
+                maxX = renderableParts.maxOf { it.bounds.maxX },
+                maxY = renderableParts.maxOf { it.bounds.maxY },
+                maxZ = renderableParts.maxOf { it.bounds.maxZ }
             )
-            loadedMeshes = buildCenteredGpuMeshes(parts)
+            loadedMeshes = buildCenteredGpuMeshes(renderableParts)
 
             // Auto-frame camera to fit the newly loaded model cleanly
             combinedRawBounds?.let { b ->
@@ -263,7 +270,7 @@ private class BuildPlateRenderer : GLSurfaceView.Renderer {
                 targetZ = (b.sizeZ * 0.45f).coerceIn(8f, 128f)
             }
         } else {
-            parts.forEachIndexed { i, p ->
+            renderableParts.forEachIndexed { i, p ->
                 loadedMeshes.getOrNull(i)?.toolhead = p.toolhead
             }
         }
@@ -272,7 +279,7 @@ private class BuildPlateRenderer : GLSurfaceView.Renderer {
             gcodeRef = gcodePreview
             gpuLayers = gcodePreview?.layers?.map { layer ->
                 val map = layer.segmentsByTool.mapValues { (_, arr) ->
-                    toFloatBuffer(arr)
+                    buildBeadMesh(arr, layer.layerHeight)
                 }
                 GpuLayer(layer.layerIndex, layer.zHeight, map)
             }.orEmpty()
@@ -328,32 +335,26 @@ private class BuildPlateRenderer : GLSurfaceView.Renderer {
         GLES20.glLineWidth(1.5f)
         drawLines(gridBuffer, gridVertexCount, floatArrayOf(0.22f, 0.26f, 0.34f, 1f))
 
-        // 2. Draw either Pre-Slice 3D Models or Post-Slice G-code Toolpaths
+        // 2. Draw either Pre-Slice 3D Models or Post-Slice Lit 3D Bead Toolpaths
         if (mode == ViewportMode.SLICED_LAYERS && gpuLayers.isNotEmpty()) {
             val topVisible = maxVisibleLayer.coerceIn(0, gpuLayers.last().layerIndex)
             for (layer in gpuLayers) {
                 if (layer.layerIndex > topVisible) break
                 val isTopLayer = layer.layerIndex == topVisible
-                // Alternate subtle brightness per layer so individual layers stand out clearly
-                val stripe = if (layer.layerIndex % 2 == 0) 1.0f else 0.72f
-                val depthFade = 0.65f + 0.35f * (layer.layerIndex.toFloat() / maxOf(1, topVisible).toFloat())
+                // Subtle alternating shade per layer so individual layer lines read crisply
+                val stripe = if (layer.layerIndex % 2 == 0) 1.0f else 0.90f
+                val depthFade = 0.78f + 0.22f * (layer.layerIndex.toFloat() / maxOf(1, topVisible).toFloat())
+                val mult = if (isTopLayer) 1.18f else stripe * depthFade
 
-                GLES20.glLineWidth(if (isTopLayer) 4.0f else 2.2f)
-                for ((tool, buf) in layer.byTool) {
+                for ((tool, beadMesh) in layer.byTool) {
                     val baseCol = slotColors.getOrElse(tool) { floatArrayOf(1f, 0.42f, 0.21f, 1f) }
-                    val col = if (isTopLayer) {
-                        // Highlight active top layer in bright ember orange so scrubbing is unmistakable
-                        floatArrayOf(1.0f, 0.55f, 0.20f, 1.0f)
-                    } else {
-                        val mult = stripe * depthFade
-                        floatArrayOf(
-                            (baseCol[0] * mult).coerceIn(0.15f, 1f),
-                            (baseCol[1] * mult).coerceIn(0.15f, 1f),
-                            (baseCol[2] * mult).coerceIn(0.15f, 1f),
-                            1f
-                        )
-                    }
-                    drawLines(buf, buf.capacity() / 3, col)
+                    val col = floatArrayOf(
+                        (baseCol[0] * mult).coerceIn(0.16f, 1f),
+                        (baseCol[1] * mult).coerceIn(0.16f, 1f),
+                        (baseCol[2] * mult).coerceIn(0.16f, 1f),
+                        1f
+                    )
+                    drawLitBeadMesh(beadMesh, col)
                 }
             }
         } else {
@@ -426,6 +427,142 @@ private class BuildPlateRenderer : GLSurfaceView.Renderer {
 
         GLES20.glDisableVertexAttribArray(posHandle)
         GLES20.glDisableVertexAttribArray(normHandle)
+    }
+
+    private fun drawLitBeadMesh(mesh: GpuBeadMesh, color: FloatArray) {
+        if (mesh.vertexCount <= 0) return
+        GLES20.glUseProgram(litProgram)
+        val posHandle = GLES20.glGetAttribLocation(litProgram, "aPos")
+        val normHandle = GLES20.glGetAttribLocation(litProgram, "aNormal")
+        val mvpHandle = GLES20.glGetUniformLocation(litProgram, "uMvp")
+        val rotHandle = GLES20.glGetUniformLocation(litProgram, "uRot")
+        val colHandle = GLES20.glGetUniformLocation(litProgram, "uColor")
+
+        GLES20.glUniformMatrix4fv(mvpHandle, 1, false, mvpMatrix, 0)
+        GLES20.glUniformMatrix4fv(rotHandle, 1, false, identityMatrix, 0)
+        GLES20.glUniform4fv(colHandle, 1, color, 0)
+
+        val strideBytes = 6 * 4
+        GLES20.glEnableVertexAttribArray(posHandle)
+        mesh.buffer.position(0)
+        GLES20.glVertexAttribPointer(posHandle, 3, GLES20.GL_FLOAT, false, strideBytes, mesh.buffer)
+
+        GLES20.glEnableVertexAttribArray(normHandle)
+        mesh.buffer.position(3)
+        GLES20.glVertexAttribPointer(normHandle, 3, GLES20.GL_FLOAT, false, strideBytes, mesh.buffer)
+
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLES, 0, mesh.vertexCount)
+
+        GLES20.glDisableVertexAttribArray(posHandle)
+        GLES20.glDisableVertexAttribArray(normHandle)
+    }
+
+    /**
+     * Expands 2D-per-layer line segments `[x1, y1, z1, x2, y2, z2, ...]` into a chamfered
+     * 3D extruded filament bead (`GL_TRIANGLES`) with interleaved position+normal attributes.
+     */
+    private fun buildBeadMesh(segments: FloatArray, layerHeight: Float): GpuBeadMesh {
+        val segCount = segments.size / 6
+        if (segCount <= 0) {
+            return GpuBeadMesh(toFloatBuffer(FloatArray(0)), 0)
+        }
+        val h = layerHeight.coerceIn(0.08f, 0.35f)
+        val hwTop = 0.15f
+        val hwBot = 0.22f
+        val verts = FloatArray(segCount * 108)
+        var out = 0
+
+        fun emitVert(x: Float, y: Float, z: Float, nx: Float, ny: Float, nz: Float) {
+            verts[out++] = x
+            verts[out++] = y
+            verts[out++] = z
+            verts[out++] = nx
+            verts[out++] = ny
+            verts[out++] = nz
+        }
+
+        fun emitQuad(
+            x1: Float, y1: Float, z1: Float,
+            x2: Float, y2: Float, z2: Float,
+            x3: Float, y3: Float, z3: Float,
+            x4: Float, y4: Float, z4: Float,
+            nx: Float, ny: Float, nz: Float
+        ) {
+            emitVert(x1, y1, z1, nx, ny, nz)
+            emitVert(x2, y2, z2, nx, ny, nz)
+            emitVert(x3, y3, z3, nx, ny, nz)
+            emitVert(x1, y1, z1, nx, ny, nz)
+            emitVert(x3, y3, z3, nx, ny, nz)
+            emitVert(x4, y4, z4, nx, ny, nz)
+        }
+
+        for (i in 0 until segCount) {
+            val base = i * 6
+            val x1 = segments[base]
+            val y1 = segments[base + 1]
+            val z1 = segments[base + 2]
+            val x2 = segments[base + 3]
+            val y2 = segments[base + 4]
+            val z2 = segments[base + 5]
+
+            val dx = x2 - x1
+            val dy = y2 - y1
+            val len = sqrt(dx * dx + dy * dy)
+            if (len < 1e-4f) continue
+
+            val px = -dy / len
+            val py = dx / len
+
+            val zTop1 = z1
+            val zTop2 = z2
+            val zBot1 = (z1 - h).coerceAtLeast(0f)
+            val zBot2 = (z2 - h).coerceAtLeast(0f)
+
+            val tl1x = x1 + px * hwTop; val tl1y = y1 + py * hwTop
+            val tr1x = x1 - px * hwTop; val tr1y = y1 - py * hwTop
+            val tl2x = x2 + px * hwTop; val tl2y = y2 + py * hwTop
+            val tr2x = x2 - px * hwTop; val tr2y = y2 - py * hwTop
+
+            val bl1x = x1 + px * hwBot; val bl1y = y1 + py * hwBot
+            val br1x = x1 - px * hwBot; val br1y = y1 - py * hwBot
+            val bl2x = x2 + px * hwBot; val bl2y = y2 + py * hwBot
+            val br2x = x2 - px * hwBot; val br2y = y2 - py * hwBot
+
+            // Top face
+            emitQuad(
+                tl1x, tl1y, zTop1,
+                tr1x, tr1y, zTop1,
+                tr2x, tr2y, zTop2,
+                tl2x, tl2y, zTop2,
+                0f, 0f, 1f
+            )
+            // Left beveled side
+            val lnx = px * 0.89f; val lny = py * 0.89f
+            emitQuad(
+                bl1x, bl1y, zBot1,
+                tl1x, tl1y, zTop1,
+                tl2x, tl2y, zTop2,
+                bl2x, bl2y, zBot2,
+                lnx, lny, 0.45f
+            )
+            // Right beveled side
+            emitQuad(
+                tr1x, tr1y, zTop1,
+                br1x, br1y, zBot1,
+                br2x, br2y, zBot2,
+                tr2x, tr2y, zTop2,
+                -lnx, -lny, 0.45f
+            )
+        }
+
+        val buffer = ByteBuffer.allocateDirect(out * 4)
+            .order(ByteOrder.nativeOrder())
+            .asFloatBuffer()
+            .apply {
+                put(verts, 0, out)
+                position(0)
+            }
+        return GpuBeadMesh(buffer = buffer, vertexCount = out / 6)
     }
 
     private fun buildGridGeometry() {

@@ -128,10 +128,7 @@ object ThreeMfImporter {
         val result = ArrayList<MeshPart>(finalPairs.size)
 
         finalPairs.forEachIndexed { idx, (raw, worldTransform) ->
-            if (raw.isNonModelType || raw.id in modelSettings.nonModelPartIds) {
-                raw.stlFile.delete()
-                return@forEachIndexed
-            }
+            val isNegative = raw.isNonModelType || raw.id in modelSettings.nonModelPartIds
 
             val metaName = modelSettings.names[raw.id]?.takeIf { it.isNotBlank() }
             val displayName = if (raw.name.startsWith("Part_") && metaName != null) {
@@ -184,9 +181,10 @@ object ThreeMfImporter {
                     triangleCount = raw.triangleCount,
                     bounds = finalBounds,
                     toolhead = toolhead,
-                    sourceColorHex = normalizeHex(raw.materialHex ?: paletteHex),
+                    sourceColorHex = if (isNegative) null else normalizeHex(raw.materialHex ?: paletteHex),
                     isPaintedInlay = raw.isPaintedInlay,
-                    sourcePaintExtruder = if (raw.isPaintedInlay) raw.paintExtruder1Based else null
+                    sourcePaintExtruder = if (raw.isPaintedInlay) raw.paintExtruder1Based else null,
+                    isNegativePart = isNegative
                 )
             )
         }

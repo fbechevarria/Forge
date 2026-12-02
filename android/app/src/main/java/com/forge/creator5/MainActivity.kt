@@ -1,7 +1,10 @@
 package com.forge.creator5
 
+import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.provider.OpenableColumns
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -28,6 +31,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.zIndex
+import androidx.lifecycle.lifecycleScope
 import com.forge.creator5.lan.MaterialMappingEntry
 import com.forge.creator5.ui.ForgeTheme
 import com.forge.creator5.ui.ModelBrowserScreen
@@ -35,6 +39,9 @@ import com.forge.creator5.ui.PrinterDashboardScreen
 import com.forge.creator5.ui.PrinterViewModel
 import com.forge.creator5.ui.SlicerScreen
 import com.forge.creator5.ui.SlicerViewModel
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 
 class MainActivity : ComponentActivity() {
@@ -62,22 +69,32 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private var pendingSwitchToSlicer by mutableStateOf(false)
+
     private val pickModelLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri != null) {
-            slicerViewModel.importModelUri(uri)
+            importUriToSlicer(uri, switchToSlicer = true)
         }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        handleIncomingIntent(intent)
         setContent {
             ForgeTheme {
                 var selectedTab by rememberSaveable { mutableIntStateOf(0) }
                 var hasOpenedBrowser by rememberSaveable { mutableStateOf(false) }
                 val printerState by printerViewModel.uiState.collectAsState()
                 val slicerState by slicerViewModel.uiState.collectAsState()
+
+                LaunchedEffect(pendingSwitchToSlicer) {
+                    if (pendingSwitchToSlicer) {
+                        pendingSwitchToSlicer = false
+                        selectedTab = 2
+                    }
+                }
 
                 // Keep Slicer machine profile and part toolheads synced to the connected printer
                 LaunchedEffect(printerState.detail, slicerState.parts.size) {
@@ -127,7 +144,7 @@ class MainActivity : ComponentActivity() {
                                     isVisible = selectedTab == 1,
                                     onModelDownloaded = { downloadedFile ->
                                         slicerViewModel.importDownloadedFile(downloadedFile)
-                                        selectedTab = 2 // Jump straight to Slicer 3D Build Plate!
+                                        selectedTab = 2
                                     }
                                 )
                             }
@@ -217,5 +234,65 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingIntent(intent)
+    }
+
+    private fun handleIncomingIntent(intent: Intent?) {
+        intent ?: return
+        val uri: Uri? = when (intent.action) {
+            Intent.ACTION_VIEW -> intent.data
+            Intent.ACTION_SEND -> {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM)
+                }
+            }
+            else -> null
+        }
+        if (uri != null) {
+            importUriToSlicer(uri, switchToSlicer = true)
+        }
+    }
+
+    private fun importUriToSlicer(uri: Uri, switchToSlicer: Boolean) {
+        if (switchToSlicer) {
+            pendingSwitchToSlicer = true
+        }
+        lifecycleScope.launch(Dispatchers.IO) {
+            val fileName = queryDisplayName(uri) ?: "model.3mf"
+            val safeName = fileName.replace(Regex("[^A-Za-z0-9._-]"), "_")
+            val tmpFile = File(cacheDir, "import_${System.currentTimeMillis()}_$safeName")
+            val copied = runCatching {
+                contentResolver.openInputStream(uri)?.use { input ->
+                    tmpFile.outputStream().use { output -> input.copyTo(output, 64 * 1024) }
+                } ?: error("Cannot open file")
+            }.isSuccess
+            withContext(Dispatchers.Main) {
+                if (copied && tmpFile.exists()) {
+                    slicerViewModel.importDownloadedFile(tmpFile)
+                } else {
+                    slicerViewModel.importModelUri(uri)
+                }
+            }
+        }
+    }
+
+    private fun queryDisplayName(uri: Uri): String? {
+        if (uri.scheme == "content") {
+            contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0) return cursor.getString(idx)
+                }
+            }
+        }
+        return uri.lastPathSegment
     }
 }
