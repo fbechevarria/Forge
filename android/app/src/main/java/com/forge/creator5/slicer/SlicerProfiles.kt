@@ -50,7 +50,7 @@ data class MachineProfile(
     val retractLengthMm: Double = 0.8,
     val retractLiftMm: Double = 0.4,
     val retractSpeedMmS: Int = 30,
-    val retractLengthToolchangeMm: Double = 1.2,
+    val retractLengthToolchangeMm: Double = 3.0,
     val maxFeedrateX: Int = 600,
     val maxFeedrateY: Int = 600,
     val maxFeedrateZ: Int = 20,
@@ -143,8 +143,18 @@ data class MachineProfile(
         }.joinToString("\n")
     }
 
-    fun buildToolchangeGcode(): String =
-        if (toolheadCount > 1) "T[next_extruder]" else ""
+    fun buildToolchangeGcode(): String {
+        if (toolheadCount <= 1) return ""
+        if (postProcessMode == GcodePostProcessMode.PRUSA_STANDARD) return "T[next_extruder]"
+        return buildList {
+            add("{if previous_extruder != -1 && previous_extruder != next_extruder}M104 T[previous_extruder] S{idle_temperature[previous_extruder]}{endif}")
+            add("T[next_extruder]")
+            add("M109 T[next_extruder] S{if layer_num == 0}{first_layer_temperature[next_extruder]}{else}{temperature[next_extruder]}{endif}")
+            if (pressureAdvance > 0.0) {
+                add("SET_PRESSURE_ADVANCE ADVANCE=${formatDim(pressureAdvance)}")
+            }
+        }.joinToString("\n")
+    }
 
     fun buildEndGcode(): String {
         if (postProcessMode == GcodePostProcessMode.PRUSA_STANDARD) {

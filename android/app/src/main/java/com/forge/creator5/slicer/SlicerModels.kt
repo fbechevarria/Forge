@@ -38,7 +38,8 @@ data class MeshPart(
     val bounds: BoundingBox,
     val toolhead: Int = 0, // 0..3 maps to Creator 5 T0..T3 (Slot 1..4)
     val sourceColorHex: String? = null, // Original .3mf filament/material hex color if present
-    val isPaintedInlay: Boolean = false // Closed inward-thickened inlay carved from painted surface triangles
+    val isPaintedInlay: Boolean = false, // Closed inward-thickened inlay carved from painted surface triangles
+    val sourcePaintExtruder: Int? = null // Original 1-based paint_color extruder bucket (1..15) if painted inlay
 )
 
 enum class MaterialPreset(

@@ -12,10 +12,12 @@ import kotlinx.coroutines.withContext
 import ru.ytkab0bp.slicebeam.slic3r.Native
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
+import java.io.BufferedReader
 import java.io.BufferedWriter
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -24,6 +26,7 @@ import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
 import java.util.zip.ZipEntry
+import java.util.zip.ZipFile
 import java.util.zip.ZipOutputStream
 import kotlin.coroutines.coroutineContext
 import kotlin.math.ceil
@@ -444,15 +447,19 @@ class ForgeSlicerRunner(private val context: Context) {
                 writer.write("  <resources>\n")
                 parts.forEachIndexed { idx, part ->
                     val partId = idx + 1
+                    val welded = weldStlToIndexedMesh(part.stlFile)
                     writer.write("    <object id=\"$partId\" type=\"model\">\n")
                     writer.write("      <mesh>\n")
                     writer.write("        <vertices>\n")
-                    val triCount = streamStlVerticesTo3mf(part.stlFile, writer)
+                    for (v in 0 until welded.vertexCount) {
+                        val base = v * 3
+                        writer.write("          <vertex x=\"${welded.coords[base]}\" y=\"${welded.coords[base + 1]}\" z=\"${welded.coords[base + 2]}\"/>\n")
+                    }
                     writer.write("        </vertices>\n")
                     writer.write("        <triangles>\n")
-                    for (t in 0 until triCount) {
-                        val v = t * 3
-                        writer.write("          <triangle v1=\"$v\" v2=\"${v + 1}\" v3=\"${v + 2}\"/>\n")
+                    for (t in 0 until welded.triangleCount) {
+                        val base = t * 3
+                        writer.write("          <triangle v1=\"${welded.indices[base]}\" v2=\"${welded.indices[base + 1]}\" v3=\"${welded.indices[base + 2]}\"/>\n")
                     }
                     writer.write("        </triangles>\n")
                     writer.write("      </mesh>\n")
@@ -465,19 +472,127 @@ class ForgeSlicerRunner(private val context: Context) {
             }
         }
 
+        private class WeldedMesh(
+            val coords: FloatArray,
+            val vertexCount: Int,
+            val indices: IntArray,
+            val triangleCount: Int
+        )
+
+        private class VertexWelder(initialVerts: Int = 4096) {
+            var coords = FloatArray(initialVerts * 3)
+                private set
+            var vertexCount = 0
+                private set
+            var indices = IntArray(initialVerts * 6)
+                private set
+            private var indexCount = 0
+            private var table = IntArray(8192) { -1 }
+
+            private fun normZero(v: Float): Float = if (v == 0f) 0f else v
+
+            private fun rehash() {
+                val newTable = IntArray(table.size * 2) { -1 }
+                val mask = newTable.size - 1
+                for (i in 0 until vertexCount) {
+                    val base = i * 3
+                    val bx = java.lang.Float.floatToRawIntBits(coords[base])
+                    val by = java.lang.Float.floatToRawIntBits(coords[base + 1])
+                    val bz = java.lang.Float.floatToRawIntBits(coords[base + 2])
+                    var h = (bx * 73856093) xor (by * 19349663) xor (bz * 83492791)
+                    h = h xor (h ushr 16)
+                    var slot = h and mask
+                    while (newTable[slot] != -1) {
+                        slot = (slot + 1) and mask
+                    }
+                    newTable[slot] = i
+                }
+                table = newTable
+            }
+
+            private fun getOrInsert(rawX: Float, rawY: Float, rawZ: Float): Int {
+                val x = normZero(rawX)
+                val y = normZero(rawY)
+                val z = normZero(rawZ)
+                val bx = java.lang.Float.floatToRawIntBits(x)
+                val by = java.lang.Float.floatToRawIntBits(y)
+                val bz = java.lang.Float.floatToRawIntBits(z)
+                var h = (bx * 73856093) xor (by * 19349663) xor (bz * 83492791)
+                h = h xor (h ushr 16)
+                val mask = table.size - 1
+                var slot = h and mask
+                while (table[slot] != -1) {
+                    val existing = table[slot]
+                    val base = existing * 3
+                    if (java.lang.Float.floatToRawIntBits(coords[base]) == bx &&
+                        java.lang.Float.floatToRawIntBits(coords[base + 1]) == by &&
+                        java.lang.Float.floatToRawIntBits(coords[base + 2]) == bz
+                    ) {
+                        return existing
+                    }
+                    slot = (slot + 1) and mask
+                }
+
+                if ((vertexCount + 1) * 10 >= table.size * 7) {
+                    rehash()
+                    val newMask = table.size - 1
+                    slot = h and newMask
+                    while (table[slot] != -1) {
+                        slot = (slot + 1) and newMask
+                    }
+                }
+
+                val newIdx = vertexCount
+                if ((newIdx + 1) * 3 > coords.size) {
+                    coords = coords.copyOf(coords.size * 2)
+                }
+                val base = newIdx * 3
+                coords[base] = x
+                coords[base + 1] = y
+                coords[base + 2] = z
+                vertexCount++
+                table[slot] = newIdx
+                return newIdx
+            }
+
+            fun addTriangle(
+                x1: Float, y1: Float, z1: Float,
+                x2: Float, y2: Float, z2: Float,
+                x3: Float, y3: Float, z3: Float
+            ) {
+                val i1 = getOrInsert(x1, y1, z1)
+                val i2 = getOrInsert(x2, y2, z2)
+                val i3 = getOrInsert(x3, y3, z3)
+                if (i1 == i2 || i2 == i3 || i3 == i1) return
+                if (indexCount + 3 > indices.size) {
+                    indices = indices.copyOf(indices.size * 2)
+                }
+                indices[indexCount++] = i1
+                indices[indexCount++] = i2
+                indices[indexCount++] = i3
+            }
+
+            fun build(): WeldedMesh = WeldedMesh(
+                coords = coords,
+                vertexCount = vertexCount,
+                indices = indices,
+                triangleCount = indexCount / 3
+            )
+        }
+
         private fun writeTextEntry(zos: ZipOutputStream, name: String, text: String) {
             zos.putNextEntry(ZipEntry(name))
             zos.write(text.toByteArray(Charsets.UTF_8))
             zos.closeEntry()
         }
 
-        private fun streamStlVerticesTo3mf(stlFile: File, writer: java.io.Writer): Int {
+        private fun weldStlToIndexedMesh(stlFile: File): WeldedMesh {
             val summary = StlUtils.inspect(stlFile)
+            val welder = VertexWelder(maxOf(256, summary.triangleCount / 2))
             if (summary.isBinary) {
                 val triCount = summary.triangleCount
                 val triBuf = ByteArray(50)
                 val bb = ByteBuffer.wrap(triBuf).order(ByteOrder.LITTLE_ENDIAN)
-                var written = 0
                 BufferedInputStream(FileInputStream(stlFile), 64 * 1024).use { input ->
                     input.skip(84)
                     repeat(triCount) {
@@ -488,21 +603,19 @@ class ForgeSlicerRunner(private val context: Context) {
                             offset += r
                         }
                         if (offset == 50) {
-                            for (v in 0 until 3) {
-                                val base = 12 + v * 12
-                                val x = bb.getFloat(base)
-                                val y = bb.getFloat(base + 4)
-                                val z = bb.getFloat(base + 8)
-                                writer.write("          <vertex x=\"$x\" y=\"$y\" z=\"$z\"/>\n")
-                            }
-                            written++
+                            welder.addTriangle(
+                                bb.getFloat(12), bb.getFloat(16), bb.getFloat(20),
+                                bb.getFloat(24), bb.getFloat(28), bb.getFloat(32),
+                                bb.getFloat(36), bb.getFloat(40), bb.getFloat(44)
+                            )
                         }
                     }
                 }
-                return written
+                return welder.build()
             }
 
-            var vertexCount = 0
+            val tri = FloatArray(9)
+            var tIdx = 0
             stlFile.bufferedReader().useLines { lines ->
                 for (raw in lines) {
                     val line = raw.trim()
@@ -512,13 +625,122 @@ class ForgeSlicerRunner(private val context: Context) {
                             val x = parts[1].toFloatOrNull() ?: continue
                             val y = parts[2].toFloatOrNull() ?: continue
                             val z = parts[3].toFloatOrNull() ?: continue
-                            writer.write("          <vertex x=\"$x\" y=\"$y\" z=\"$z\"/>\n")
-                            vertexCount++
+                            tri[tIdx++] = x
+                            tri[tIdx++] = y
+                            tri[tIdx++] = z
+                            if (tIdx == 9) {
+                                welder.addTriangle(
+                                    tri[0], tri[1], tri[2],
+                                    tri[3], tri[4], tri[5],
+                                    tri[6], tri[7], tri[8]
+                                )
+                                tIdx = 0
+                            }
                         }
                     }
                 }
             }
-            return vertexCount / 3
+            return welder.build()
+        }
+
+        private val PAINT_ATTR_RE = Regex("""((?:paint_color|mmu_segmentation)=")([0-9A-Fa-f]+)(")""")
+
+        fun remapPaintColorAttr(paintAttr: String, extruderMap: Map<Int, Int>): String {
+            if (paintAttr.isBlank() || extruderMap.isEmpty()) return paintAttr
+            val s = paintAttr.trim()
+            val len = s.length
+            val inNibbles = IntArray(len)
+            for (k in 0 until len) {
+                val v = s[len - 1 - k].digitToIntOrNull(16) ?: return paintAttr
+                inNibbles[k] = v
+            }
+
+            val outNibbles = ArrayList<Int>(len)
+            var idx = 0
+
+            fun visit(): Boolean {
+                if (idx >= len) return false
+                val n = inNibbles[idx++]
+                val splitSides = n and 0x3
+                if (splitSides == 0) {
+                    var state = (n ushr 2) and 0x3
+                    if (state == 3) {
+                        if (idx >= len) return false
+                        state = 3 + inNibbles[idx++]
+                    }
+                    if (state == 0) {
+                        outNibbles.add(n)
+                    } else {
+                        val mapped = (extruderMap[state] ?: state).coerceIn(1, 15)
+                        if (mapped < 3) {
+                            outNibbles.add(mapped shl 2)
+                        } else {
+                            outNibbles.add(0xC)
+                            outNibbles.add(mapped - 3)
+                        }
+                    }
+                    return true
+                } else {
+                    outNibbles.add(n)
+                    val children = splitSides + 1
+                    for (c in 0 until children) {
+                        if (!visit()) return false
+                    }
+                    return true
+                }
+            }
+
+            if (!visit() || idx != len) return paintAttr
+
+            val sb = StringBuilder(outNibbles.size)
+            for (i in outNibbles.size - 1 downTo 0) {
+                sb.append("0123456789ABCDEF"[outNibbles[i]])
+            }
+            return sb.toString()
+        }
+
+        fun remap3mfPaintColors(src3mf: File, dest3mf: File, extruderMap: Map<Int, Int>) {
+            dest3mf.parentFile?.mkdirs()
+            val buf = ByteArray(64 * 1024)
+            ZipFile(src3mf).use { zip ->
+                ZipOutputStream(BufferedOutputStream(FileOutputStream(dest3mf), 64 * 1024)).use { zos ->
+                    val entries = zip.entries()
+                    while (entries.hasMoreElements()) {
+                        val entry = entries.nextElement()
+                        val outEntry = ZipEntry(entry.name)
+                        zos.putNextEntry(outEntry)
+                        if (!entry.isDirectory) {
+                            if (entry.name.lowercase(Locale.US).endsWith(".model")) {
+                                val reader = BufferedReader(InputStreamReader(zip.getInputStream(entry), Charsets.UTF_8), 64 * 1024)
+                                val writer = BufferedWriter(OutputStreamWriter(zos, Charsets.UTF_8), 64 * 1024)
+                                var line = reader.readLine()
+                                while (line != null) {
+                                    val updated = if (line.contains("paint_color=") || line.contains("mmu_segmentation=")) {
+                                        PAINT_ATTR_RE.replace(line) { m ->
+                                            m.groupValues[1] + remapPaintColorAttr(m.groupValues[2], extruderMap) + m.groupValues[3]
+                                        }
+                                    } else {
+                                        line
+                                    }
+                                    writer.write(updated)
+                                    writer.write('\n'.code)
+                                    line = reader.readLine()
+                                }
+                                writer.flush()
+                            } else {
+                                zip.getInputStream(entry).use { input ->
+                                    while (true) {
+                                        val r = input.read(buf)
+                                        if (r <= 0) break
+                                        zos.write(buf, 0, r)
+                                    }
+                                }
+                            }
+                        }
+                        zos.closeEntry()
+                    }
+                }
+            }
         }
 
         private fun escapeXmlAttr(value: String): String =
@@ -531,11 +753,18 @@ class ForgeSlicerRunner(private val context: Context) {
 
         fun countLayersInGcode(gcodeFile: File): Int {
             var count = 0
+            var sawCommandSinceLastMarker = true
             gcodeFile.bufferedReader(Charsets.UTF_8, 64 * 1024).useLines { lines ->
                 for (line in lines) {
                     val trimmed = line.trim()
+                    if (trimmed.isEmpty()) continue
                     if (trimmed.startsWith(";LAYER_CHANGE") || trimmed.startsWith(";LAYER:")) {
-                        count++
+                        if (sawCommandSinceLastMarker) {
+                            count++
+                            sawCommandSinceLastMarker = false
+                        }
+                    } else if (!trimmed.startsWith(";")) {
+                        sawCommandSinceLastMarker = true
                     }
                 }
             }
@@ -826,11 +1055,32 @@ class ForgeSlicerRunner(private val context: Context) {
                 outputGcode.parentFile ?: context.cacheDir,
                 "_assembly_${System.currentTimeMillis()}.3mf"
             )
+            val tempRemapped3mf = File(
+                outputGcode.parentFile ?: context.cacheDir,
+                "_remapped_${System.currentTimeMillis()}.3mf"
+            )
 
             var model: SlicerModel? = null
             try {
                 if (source3mfFile != null && source3mfFile.exists()) {
-                    val nativeModel = ForgeSlicer.loadModel(source3mfFile)
+                    val maxToolIdx = (toolCount - 1).coerceAtLeast(0)
+                    val paintRemap = config.parts
+                        .filter { it.isPaintedInlay && it.sourcePaintExtruder != null }
+                        .mapNotNull { part ->
+                            val srcExt = part.sourcePaintExtruder!!
+                            val dstExt = part.toolhead.coerceIn(0, maxToolIdx) + 1
+                            if (srcExt != dstExt) srcExt to dstExt else null
+                        }
+                        .toMap()
+
+                    val nativeInput3mf = if (paintRemap.isNotEmpty()) {
+                        remap3mfPaintColors(source3mfFile, tempRemapped3mf, paintRemap)
+                        tempRemapped3mf
+                    } else {
+                        source3mfFile
+                    }
+
+                    val nativeModel = ForgeSlicer.loadModel(nativeInput3mf)
                     val objects = nativeModel.objects
                     val hasNativeFeatures = objects.any { obj ->
                         obj.parts.any { it.hasPaintColor() || it.type != SlicerModel.PartType.MODEL_PART }
@@ -900,6 +1150,7 @@ class ForgeSlicerRunner(private val context: Context) {
             } finally {
                 model?.close()
                 tempAssemblyFile.delete()
+                tempRemapped3mf.delete()
             }
         }
     }

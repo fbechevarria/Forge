@@ -128,6 +128,11 @@ object ThreeMfImporter {
         val result = ArrayList<MeshPart>(finalPairs.size)
 
         finalPairs.forEachIndexed { idx, (raw, worldTransform) ->
+            if (raw.isNonModelType || raw.id in modelSettings.nonModelPartIds) {
+                raw.stlFile.delete()
+                return@forEachIndexed
+            }
+
             val metaName = modelSettings.names[raw.id]?.takeIf { it.isNotBlank() }
             val displayName = if (raw.name.startsWith("Part_") && metaName != null) {
                 val colorSuffix = Regex(""" \(Color \d+\)$""").find(raw.name)?.value.orEmpty()
@@ -180,7 +185,8 @@ object ThreeMfImporter {
                     bounds = finalBounds,
                     toolhead = toolhead,
                     sourceColorHex = normalizeHex(raw.materialHex ?: paletteHex),
-                    isPaintedInlay = raw.isPaintedInlay
+                    isPaintedInlay = raw.isPaintedInlay,
+                    sourcePaintExtruder = if (raw.isPaintedInlay) raw.paintExtruder1Based else null
                 )
             )
         }
@@ -326,12 +332,14 @@ object ThreeMfImporter {
 
     private data class ModelSettingsMeta(
         val extruders: Map<String, Int>,
-        val names: Map<String, String>
+        val names: Map<String, String>,
+        val nonModelPartIds: Set<String> = emptySet()
     )
 
     private fun parseModelSettings(xmlBytes: ByteArray, saxFactory: SAXParserFactory): ModelSettingsMeta {
         val extruders = mutableMapOf<String, Int>()
         val names = mutableMapOf<String, String>()
+        val nonModelPartIds = mutableSetOf<String>()
         runCatching {
             val handler = object : DefaultHandler() {
                 var currentObjectId: String? = null
@@ -356,6 +364,10 @@ object ThreeMfImporter {
                             currentPartId = attributes?.getValue("id")
                             currentPartExtruder = null
                             currentPartName = null
+                            val subtype = attributes?.getValue("subtype")?.trim()?.lowercase()
+                            if (!subtype.isNullOrBlank() && subtype != "normal_part") {
+                                currentPartId?.let { nonModelPartIds.add(it) }
+                            }
                         }
                         "metadata" -> {
                             val key = attributes?.getValue("key")?.lowercase()
@@ -410,7 +422,7 @@ object ThreeMfImporter {
             }
             saxFactory.newSAXParser().parse(xmlBytes.inputStream(), handler)
         }
-        return ModelSettingsMeta(extruders, names)
+        return ModelSettingsMeta(extruders, names, nonModelPartIds)
     }
 
     private fun normalizeHex(raw: String?): String? {
@@ -445,7 +457,8 @@ object ThreeMfImporter {
         val materialIndex: Int?,
         val materialHex: String?,
         val paintExtruder1Based: Int?,
-        val isPaintedInlay: Boolean = false
+        val isPaintedInlay: Boolean = false,
+        val isNonModelType: Boolean = false
     )
 
     private class IntTriList(initialCapacity: Int = 256) {
@@ -553,6 +566,7 @@ object ThreeMfImporter {
 
         private var currentObjId = ""
         private var currentObjName = ""
+        private var currentObjType: String? = null
         private var currentObjPid: String? = null
         private var currentObjPindex: Int? = null
         private var inMesh = false
@@ -585,6 +599,7 @@ object ThreeMfImporter {
                 "object" -> {
                     currentObjId = attributes?.getValue("id")?.takeIf { it.isNotBlank() } ?: "${partIndex + 1}"
                     currentObjName = attributes?.getValue("name")?.takeIf { it.isNotBlank() } ?: "Part_${partIndex + 1}"
+                    currentObjType = attributes?.getValue("type")?.trim()?.lowercase()
                     currentObjPid = attributes?.getValue("pid")
                     currentObjPindex = attributes?.getValue("pindex")?.toIntOrNull()
                 }
@@ -688,6 +703,8 @@ object ThreeMfImporter {
                     null
                 }
 
+                val nonModelType = currentObjType != null && currentObjType != "model"
+
                 if (finishedBase != null && baseBounds != null) {
                     onPartFinished(
                         RawExtractedPart(
@@ -700,13 +717,14 @@ object ThreeMfImporter {
                             materialIndex = pindex,
                             materialHex = matHex,
                             paintExtruder1Based = wholeMeshBucket,
-                            isPaintedInlay = false
+                            isPaintedInlay = false,
+                            isNonModelType = nonModelType
                         )
                     )
                     partIndex++
                 }
 
-                if (wholeMeshBucket == null && paintedTrisByBucket.isNotEmpty()) {
+                if (wholeMeshBucket == null && paintedTrisByBucket.isNotEmpty() && !nonModelType) {
                     val safeName = currentObjName.replace(Regex("[^A-Za-z0-9._-]"), "_")
                     for ((bucket, triList) in paintedTrisByBucket) {
                         if (triList.size < 3) continue

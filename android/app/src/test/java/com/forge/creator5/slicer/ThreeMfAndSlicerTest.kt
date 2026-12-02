@@ -105,10 +105,15 @@ class ThreeMfAndSlicerTest {
         assertEquals("1", profile.printerOptions["use_relative_e_distances"])
         assertEquals("0", profile.printerOptions["single_extruder_multi_material"])
         assertEquals("0", profile.printerOptions["single_extruder_multi_material_priming"])
+        assertEquals("3.0", profile.printerOptions["retract_length_toolchange"])
         assertEquals("", profile.printerOptions["before_layer_gcode"])
         assertTrue(profile.printerOptions["start_gcode"].orEmpty().contains("SET_PRESSURE_ADVANCE"))
         assertTrue(profile.printerOptions["end_gcode"].orEmpty().contains("M104 T3 S0"))
-        assertEquals("T[next_extruder]", profile.printerOptions["toolchange_gcode"])
+        val toolchangeGcode = profile.printerOptions["toolchange_gcode"].orEmpty()
+        assertTrue(toolchangeGcode.contains("T[next_extruder]"))
+        assertTrue(toolchangeGcode.contains("M104 T[previous_extruder] S{idle_temperature[previous_extruder]}"))
+        assertTrue(toolchangeGcode.contains("M109 T[next_extruder]"))
+        assertTrue(toolchangeGcode.contains("SET_PRESSURE_ADVANCE"))
 
         assertEquals("0.2", profile.printOptions["layer_height"])
         assertEquals("0.25", profile.printOptions["first_layer_height"])
@@ -904,6 +909,206 @@ class ThreeMfAndSlicerTest {
             assertTrue(preview.layers[0].segmentsByTool.containsKey(5))
         } finally {
             tempFile.delete()
+        }
+    }
+
+    @Test
+    fun countLayersInGcode_deduplicatesConsecutiveLayerChangeMarkers() {
+        val sample = """
+            M83
+            T0
+            ;LAYER_CHANGE
+            ;Z:0.20
+            ;HEIGHT:0.20
+            G1 X10 Y10 E0.5
+            ;LAYER_CHANGE
+            ;Z:0.40
+            ;HEIGHT:0.20
+            ;LAYER_CHANGE
+            ;Z:0.40
+            ;HEIGHT:0.20
+            G1 X20 Y20 E0.5
+        """.trimIndent()
+
+        val tempFile = Files.createTempFile("forge_dedup_layers_", ".gcode").toFile()
+        try {
+            tempFile.writeText(sample)
+            assertEquals(2, ForgeSlicerRunner.countLayersInGcode(tempFile))
+        } finally {
+            tempFile.delete()
+        }
+    }
+
+    @Test
+    fun writeAssembly3mf_weldsSharedVerticesIntoWatertightIndexedMesh() {
+        val dir = Files.createTempDirectory("forge_weld_cube").toFile()
+        try {
+            val stl = File(dir, "cube.stl")
+            val cubeTris = floatArrayOf(
+                0f, 0f, 0f, 10f, 10f, 0f, 10f, 0f, 0f,
+                0f, 0f, 0f, 0f, 10f, 0f, 10f, 10f, 0f,
+                0f, 0f, 10f, 10f, 0f, 10f, 10f, 10f, 10f,
+                0f, 0f, 10f, 10f, 10f, 10f, 0f, 10f, 10f,
+                0f, 0f, 0f, 10f, 0f, 0f, 10f, 0f, 10f,
+                0f, 0f, 0f, 10f, 0f, 10f, 0f, 0f, 10f,
+                0f, 10f, 0f, 10f, 10f, 10f, 10f, 10f, 0f,
+                0f, 10f, 0f, 0f, 10f, 10f, 10f, 10f, 10f,
+                0f, 0f, 0f, 0f, 0f, 10f, 0f, 10f, 10f,
+                0f, 0f, 0f, 0f, 10f, 10f, 0f, 10f, 0f,
+                10f, 0f, 0f, 10f, 10f, 10f, 10f, 0f, 10f,
+                10f, 0f, 0f, 10f, 10f, 0f, 10f, 10f, 10f
+            )
+            val bounds = StlUtils.writeBinaryStl(stl, "Cube", cubeTris)
+            val part = MeshPart("1", "Cube", stl, 12, bounds, toolhead = 0)
+            val dest3mf = File(dir, "cube_welded.3mf")
+
+            ForgeSlicerRunner.writeAssembly3mf(listOf(part), dest3mf)
+
+            ZipFile(dest3mf).use { zip ->
+                val objModel = zip.getInputStream(zip.getEntry("3D/Objects/object_1.model"))
+                    .bufferedReader().readText()
+                val vertexCount = Regex("""<vertex\s""").findAll(objModel).count()
+                val triMatches = Regex("""<triangle v1="(\d+)" v2="(\d+)" v3="(\d+)"/>""").findAll(objModel).toList()
+
+                assertEquals(8, vertexCount)
+                assertEquals(12, triMatches.size)
+                for (m in triMatches) {
+                    val v1 = m.groupValues[1].toInt()
+                    val v2 = m.groupValues[2].toInt()
+                    val v3 = m.groupValues[3].toInt()
+                    assertTrue(v1 in 0..7 && v2 in 0..7 && v3 in 0..7)
+                    assertTrue(v1 != v2 && v2 != v3 && v3 != v1)
+                }
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun import3mf_skipsNegativeAndOtherHelperVolumesAndTracksSourcePaintExtruder() {
+        val modelXml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">
+              <resources>
+                <object id="1" name="Body" type="model">
+                  <mesh>
+                    <vertices>
+                      <vertex x="0" y="0" z="0" />
+                      <vertex x="10" y="0" z="0" />
+                      <vertex x="5" y="10" z="0" />
+                      <vertex x="5" y="4" z="8" />
+                    </vertices>
+                    <triangles>
+                      <triangle v1="0" v2="2" v3="1" />
+                      <triangle v1="0" v2="1" v3="3" paint_color="8" />
+                      <triangle v1="1" v2="2" v3="3" />
+                      <triangle v1="2" v2="0" v3="3" />
+                    </triangles>
+                  </mesh>
+                </object>
+                <object id="2" name="HoleCut" type="other">
+                  <mesh>
+                    <vertices>
+                      <vertex x="2" y="2" z="0" />
+                      <vertex x="4" y="2" z="0" />
+                      <vertex x="3" y="4" z="15" />
+                    </vertices>
+                    <triangles>
+                      <triangle v1="0" v2="1" v3="2" />
+                    </triangles>
+                  </mesh>
+                </object>
+              </resources>
+            </model>
+        """.trimIndent()
+
+        val modelSettingsXml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <config>
+              <object id="10">
+                <metadata key="extruder" value="1"/>
+                <part id="1" subtype="normal_part">
+                  <metadata key="name" value="Body"/>
+                </part>
+                <part id="2" subtype="negative_part">
+                  <metadata key="name" value="HoleCut"/>
+                </part>
+              </object>
+            </config>
+        """.trimIndent()
+
+        val zipBytes = ByteArrayOutputStream().use { baos ->
+            ZipOutputStream(baos).use { zos ->
+                zos.putNextEntry(ZipEntry("3D/3dmodel.model"))
+                zos.write(modelXml.toByteArray(Charsets.UTF_8))
+                zos.closeEntry()
+                zos.putNextEntry(ZipEntry("Metadata/model_settings.config"))
+                zos.write(modelSettingsXml.toByteArray(Charsets.UTF_8))
+                zos.closeEntry()
+            }
+            baos.toByteArray()
+        }
+
+        val outDir = Files.createTempDirectory("forge_neg_filter_test").toFile()
+        try {
+            val parts = ThreeMfImporter.import3mf(zipBytes.inputStream(), outDir)
+            assertEquals(2, parts.size)
+            assertEquals("Body", parts[0].name)
+            assertNull(parts[0].sourcePaintExtruder)
+            assertEquals("Body (Color 2)", parts[1].name)
+            assertEquals(1, parts[1].toolhead)
+            assertEquals(2, parts[1].sourcePaintExtruder)
+        } finally {
+            outDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun remapPaintColorAttr_and_remap3mfPaintColors_preserveSubdivisionAndRemapExtruders() {
+        assertEquals("1C", ForgeSlicerRunner.remapPaintColorAttr("8", mapOf(2 to 4)))
+        assertEquals("8", ForgeSlicerRunner.remapPaintColorAttr("1C", mapOf(4 to 2)))
+        assertEquals("800A", ForgeSlicerRunner.remapPaintColorAttr("1C00A", mapOf(4 to 2)))
+        assertEquals("80883", ForgeSlicerRunner.remapPaintColorAttr("1C01C1C3", mapOf(4 to 2)))
+
+        val dir = Files.createTempDirectory("forge_remap_3mf_test").toFile()
+        try {
+            val src = File(dir, "src.3mf")
+            val dst = File(dir, "dst.3mf")
+            val modelXml = """
+                <?xml version="1.0" encoding="UTF-8"?>
+                <model unit="millimeter">
+                  <resources>
+                    <object id="1" type="model">
+                      <mesh>
+                        <vertices><vertex x="0" y="0" z="0"/><vertex x="10" y="0" z="0"/><vertex x="0" y="10" z="0"/></vertices>
+                        <triangles><triangle v1="0" v2="1" v3="2" paint_color="8"/></triangles>
+                      </mesh>
+                    </object>
+                  </resources>
+                </model>
+            """.trimIndent()
+            ZipOutputStream(src.outputStream()).use { zos ->
+                zos.putNextEntry(ZipEntry("3D/Objects/object_1.model"))
+                zos.write(modelXml.toByteArray(Charsets.UTF_8))
+                zos.closeEntry()
+                zos.putNextEntry(ZipEntry("Metadata/custom.txt"))
+                zos.write("keep-me".toByteArray(Charsets.UTF_8))
+                zos.closeEntry()
+            }
+
+            ForgeSlicerRunner.remap3mfPaintColors(src, dst, mapOf(2 to 4))
+
+            ZipFile(dst).use { zip ->
+                val remappedModel = zip.getInputStream(zip.getEntry("3D/Objects/object_1.model"))
+                    .bufferedReader().readText()
+                val keptMeta = zip.getInputStream(zip.getEntry("Metadata/custom.txt"))
+                    .bufferedReader().readText()
+                assertTrue(remappedModel.contains("""paint_color="1C""""))
+                assertEquals("keep-me", keptMeta)
+            }
+        } finally {
+            dir.deleteRecursively()
         }
     }
 }
