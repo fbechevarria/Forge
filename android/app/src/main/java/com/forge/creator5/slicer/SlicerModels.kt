@@ -1,7 +1,9 @@
 package com.forge.creator5.slicer
 
+import com.forge.creator5.lan.FilamentSlotInfo
 import kotlinx.serialization.Serializable
 import java.io.File
+import java.util.Locale
 
 data class BoundingBox(
     val minX: Float,
@@ -40,7 +42,8 @@ data class MeshPart(
     val sourceColorHex: String? = null, // Original .3mf filament/material hex color if present
     val isPaintedInlay: Boolean = false, // Closed inward-thickened inlay carved from painted surface triangles
     val sourcePaintExtruder: Int? = null, // Original 1-based paint_color extruder bucket (1..15) if painted inlay
-    val isNegativePart: Boolean = false // Negative/boolean cutout volume (listed for deletion, not rendered)
+    val isNegativePart: Boolean = false, // Negative/boolean cutout volume (listed for deletion, not rendered)
+    val groupId: String = id // Parts sharing a groupId (e.g. articulated flexy animal) move & arrange as one unit
 )
 
 enum class MaterialPreset(
@@ -189,4 +192,250 @@ data class SliceResult(
     val layerCount: Int,
     val filamentUsedMetersByTool: List<Double> = emptyList()
 )
+
+/**
+ * Matches imported model colors (`MeshPart.sourceColorHex`) to the closest loaded
+ * filament spools (`FilamentSlotInfo.materialColor`) on the connected printer.
+ */
+object FilamentColorMatcher {
+
+    fun remapPartsToPrinterSlots(
+        parts: List<MeshPart>,
+        slots: List<FilamentSlotInfo>,
+        maxToolheads: Int = 4
+    ): List<MeshPart> {
+        if (parts.isEmpty() || maxToolheads <= 0) return parts
+        val loaded = slots
+            .filter { it.hasFilament && (it.slotId - 1) in 0 until maxToolheads }
+            .sortedBy { it.slotId }
+        if (loaded.isEmpty()) return parts
+
+        val loadedTools = loaded.map { it.slotId - 1 }
+        val loadedRgbs = loaded.associate { (it.slotId - 1) to parseRgb(it.materialColor) }
+
+        data class GroupKey(val origTool: Int, val hex: String?)
+
+        val groups = linkedSetOf<GroupKey>()
+        for (part in parts) {
+            if (!part.isNegativePart) {
+                groups += GroupKey(part.toolhead.coerceIn(0, maxToolheads - 1), normalizeHex(part.sourceColorHex))
+            }
+        }
+        if (groups.isEmpty()) return parts
+
+        val groupList = groups.toList()
+        val assigned = HashMap<GroupKey, Int>(groupList.size)
+        val usedSlots = HashSet<Int>(loadedTools.size)
+
+        // 1. Greedy 1-to-1 perceptual RGB matching for groups that carry a model hex color
+        data class Candidate(val group: GroupKey, val slotTool: Int, val distSq: Double)
+        val candidates = ArrayList<Candidate>()
+        for (g in groupList) {
+            val rgb = parseRgb(g.hex) ?: continue
+            for (slotTool in loadedTools) {
+                val slotRgb = loadedRgbs[slotTool] ?: continue
+                candidates += Candidate(g, slotTool, colorDistanceSq(rgb, slotRgb))
+            }
+        }
+        candidates.sortBy { it.distSq }
+        for (c in candidates) {
+            if (c.group !in assigned && c.slotTool !in usedSlots) {
+                assigned[c.group] = c.slotTool
+                usedSlots += c.slotTool
+            }
+        }
+
+        // 2. Any leftover colored groups (more model colors than loaded spools) -> closest overall
+        for (g in groupList) {
+            if (g in assigned && assigned[g] != null) continue
+            val rgb = parseRgb(g.hex) ?: continue
+            val best = loadedTools.minByOrNull { slotTool ->
+                val slotRgb = loadedRgbs[slotTool]
+                if (slotRgb != null) colorDistanceSq(rgb, slotRgb) else Double.MAX_VALUE
+            }
+            if (best != null) {
+                assigned[g] = best
+                usedSlots += best
+            }
+        }
+
+        // 3. Uncolored parts (.stl) -> keep loaded slot if valid, else pick unused/first loaded slot
+        var rr = 0
+        for (g in groupList) {
+            if (g in assigned) continue
+            val pick = when {
+                g.origTool in loadedTools && g.origTool !in usedSlots -> g.origTool
+                loadedTools.any { it !in usedSlots } -> loadedTools.first { it !in usedSlots }
+                g.origTool in loadedTools -> g.origTool
+                else -> loadedTools[rr++ % loadedTools.size]
+            }
+            assigned[g] = pick
+            usedSlots += pick
+        }
+
+        return parts.map { part ->
+            if (part.isNegativePart) {
+                part
+            } else {
+                val key = GroupKey(part.toolhead.coerceIn(0, maxToolheads - 1), normalizeHex(part.sourceColorHex))
+                val target = assigned[key] ?: part.toolhead
+                if (part.toolhead == target) part else part.copy(toolhead = target)
+            }
+        }
+    }
+
+    private fun normalizeHex(raw: String?): String? {
+        if (raw.isNullOrBlank()) return null
+        val clean = raw.trim().removePrefix("#")
+        if (clean.length < 6) return null
+        val six = clean.substring(0, 6)
+        if (!six.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }) return null
+        return "#${six.uppercase(Locale.US)}"
+    }
+
+    private fun parseRgb(raw: String?): IntArray? {
+        val norm = normalizeHex(raw) ?: return null
+        val rgb = norm.substring(1).toIntOrNull(16) ?: return null
+        return intArrayOf((rgb shr 16) and 0xFF, (rgb shr 8) and 0xFF, rgb and 0xFF)
+    }
+
+    /** Redmean-weighted perceptual RGB distance squared. */
+    private fun colorDistanceSq(a: IntArray, b: IntArray): Double {
+        val rMean = (a[0] + b[0]) / 2.0
+        val dr = (a[0] - b[0]).toDouble()
+        val dg = (a[1] - b[1]).toDouble()
+        val db = (a[2] - b[2]).toDouble()
+        return (2.0 + rMean / 256.0) * dr * dr + 4.0 * dg * dg + (2.0 + (255.0 - rMean) / 256.0) * db * db
+    }
+}
+
+/**
+ * Arranges object groups on the build plate without breaking internal relative positions
+ * (e.g., disconnected segments of a flexy animal share one groupId and move together).
+ */
+object PlateArranger {
+
+    data class GroupShift(
+        val groupId: String,
+        val dx: Float,
+        val dy: Float,
+        val dz: Float
+    )
+
+    data class ArrangeResult(
+        val shiftsByGroup: Map<String, GroupShift>,
+        val fitsOnBed: Boolean
+    )
+
+    private data class GroupBox(
+        val groupId: String,
+        val bounds: BoundingBox
+    )
+
+    private data class PlacedGroup(
+        val group: GroupBox,
+        val targetMinX: Float,
+        val targetMinY: Float
+    )
+
+    fun computeGroupArrange(
+        parts: List<MeshPart>,
+        bedWidthMm: Float,
+        bedDepthMm: Float,
+        gapMm: Float = 6f,
+        marginMm: Float = 8f
+    ): ArrangeResult {
+        if (parts.isEmpty()) return ArrangeResult(emptyMap(), fitsOnBed = true)
+
+        val grouped = parts.groupBy { it.groupId }.map { (gid, groupParts) ->
+            val ref = groupParts.filterNot { it.isNegativePart }.ifEmpty { groupParts }
+            GroupBox(
+                groupId = gid,
+                bounds = BoundingBox(
+                    minX = ref.minOf { it.bounds.minX },
+                    minY = ref.minOf { it.bounds.minY },
+                    minZ = ref.minOf { it.bounds.minZ },
+                    maxX = ref.maxOf { it.bounds.maxX },
+                    maxY = ref.maxOf { it.bounds.maxY },
+                    maxZ = ref.maxOf { it.bounds.maxZ }
+                )
+            )
+        }
+
+        val usableW = (bedWidthMm - 2f * marginMm).coerceAtLeast(20f)
+        val usableD = (bedDepthMm - 2f * marginMm).coerceAtLeast(20f)
+
+        if (grouped.size == 1) {
+            val g = grouped.first()
+            val b = g.bounds
+            val shift = GroupShift(
+                groupId = g.groupId,
+                dx = -(b.minX + b.maxX) / 2f,
+                dy = -(b.minY + b.maxY) / 2f,
+                dz = -b.minZ
+            )
+            val fits = b.sizeX <= usableW + 0.01f && b.sizeY <= usableD + 0.01f
+            return ArrangeResult(mapOf(g.groupId to shift), fitsOnBed = fits)
+        }
+
+        val sorted = grouped.sortedWith(
+            compareByDescending<GroupBox> { maxOf(it.bounds.sizeX, it.bounds.sizeY) }
+                .thenByDescending { it.bounds.sizeX * it.bounds.sizeY }
+        )
+
+        fun packRows(rowLimit: Float): Triple<List<PlacedGroup>, Float, Float> {
+            val placed = mutableListOf<PlacedGroup>()
+            var cursorX = 0f
+            var cursorY = 0f
+            var rowHeight = 0f
+            var totalW = 0f
+
+            for (g in sorted) {
+                val w = g.bounds.sizeX.coerceAtLeast(0.1f)
+                val d = g.bounds.sizeY.coerceAtLeast(0.1f)
+                if (cursorX > 0f && cursorX + w > rowLimit) {
+                    cursorX = 0f
+                    cursorY += rowHeight + gapMm
+                    rowHeight = 0f
+                }
+                placed += PlacedGroup(g, cursorX, cursorY)
+                cursorX += w + gapMm
+                if (d > rowHeight) rowHeight = d
+                totalW = maxOf(totalW, cursorX - gapMm)
+            }
+            val totalH = cursorY + rowHeight
+            return Triple(placed, totalW, totalH)
+        }
+
+        val totalArea = sorted.sumOf {
+            ((it.bounds.sizeX + gapMm) * (it.bounds.sizeY + gapMm)).toDouble()
+        }
+        val maxGroupW = sorted.maxOf { it.bounds.sizeX }
+        val balancedLimit = minOf(
+            usableW,
+            maxOf(maxGroupW, kotlin.math.sqrt(totalArea * 1.15).toFloat())
+        )
+
+        var (placed, totalW, totalH) = packRows(balancedLimit)
+        if (totalH > usableD && balancedLimit < usableW) {
+            val fallback = packRows(usableW)
+            placed = fallback.first
+            totalW = fallback.second
+            totalH = fallback.third
+        }
+
+        val shifts = placed.associate { p ->
+            val targetX = p.targetMinX - totalW / 2f
+            val targetY = p.targetMinY - totalH / 2f
+            p.group.groupId to GroupShift(
+                groupId = p.group.groupId,
+                dx = targetX - p.group.bounds.minX,
+                dy = targetY - p.group.bounds.minY,
+                dz = -p.group.bounds.minZ
+            )
+        }
+        val fits = totalW <= usableW + 0.01f && totalH <= usableD + 0.01f
+        return ArrangeResult(shiftsByGroup = shifts, fitsOnBed = fits)
+    }
+}
 

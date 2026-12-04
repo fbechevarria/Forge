@@ -140,8 +140,10 @@ class ThreeMfAndSlicerTest {
         assertEquals("2", profile.printOptions["support_material_extruder"])
         assertEquals("2", profile.printOptions["support_material_interface_extruder"])
         assertEquals("1", profile.printOptions["wipe_tower"])
-        assertEquals("28", profile.printOptions["wipe_tower_width"])
-        assertEquals("5", profile.printOptions["wipe_tower_brim_width"])
+        assertEquals("18", profile.printOptions["wipe_tower_width"])
+        assertEquals("2", profile.printOptions["wipe_tower_brim_width"])
+        assertEquals("1", profile.printOptions["wipe_tower_no_sparse_layers"])
+        assertEquals("25", profile.printOptions["wipe_tower_cone_angle"])
 
         // Default PLA toolhead aligns with Orca Creator 5 preset
         val plaTool = profile.toolheads[0]
@@ -1155,6 +1157,105 @@ class ThreeMfAndSlicerTest {
             }
         } finally {
             tempFile.delete()
+        }
+    }
+
+    @Test
+    fun filamentColorMatcher_remapsModelColorsToClosestLoadedPrinterSlots() {
+        val b = BoundingBox(0f, 0f, 0f, 10f, 10f, 10f)
+        val parts = listOf(
+            MeshPart("1", "Body", File("/tmp/body.stl"), 100, b, toolhead = 0, sourceColorHex = "#FFAAD5"),
+            MeshPart("2", "Eyes", File("/tmp/eyes.stl"), 50, b, toolhead = 1, sourceColorHex = "#000000", isPaintedInlay = true, sourcePaintExtruder = 2),
+            MeshPart("3", "Cutout", File("/tmp/cut.stl"), 20, b, toolhead = 0, isNegativePart = true)
+        )
+        val slots = listOf(
+            com.forge.creator5.lan.FilamentSlotInfo(slotId = 1, hasFilament = true, materialName = "PLA", materialColor = "#0086D6"),
+            com.forge.creator5.lan.FilamentSlotInfo(slotId = 2, hasFilament = true, materialName = "PLA", materialColor = "#FFFFFF"),
+            com.forge.creator5.lan.FilamentSlotInfo(slotId = 3, hasFilament = false, materialName = "", materialColor = ""),
+            com.forge.creator5.lan.FilamentSlotInfo(slotId = 4, hasFilament = true, materialName = "PLA", materialColor = "#1B1B1B")
+        )
+
+        val remapped = FilamentColorMatcher.remapPartsToPrinterSlots(parts, slots, maxToolheads = 4)
+        // Pink (#FFAAD5) matches White (#FFFFFF, T1) closer than Blue (#0086D6, T0)
+        assertEquals(1, remapped[0].toolhead)
+        // Black (#000000) matches Charcoal Black (#1B1B1B, T3)
+        assertEquals(3, remapped[1].toolhead)
+        // Negative part is left unchanged
+        assertEquals(0, remapped[2].toolhead)
+        assertTrue(remapped[2].isNegativePart)
+    }
+
+    @Test
+    fun plateArranger_preservesFlexyGroupRelativePositionsWhileSeparatingGroups() {
+        // Flexy dragon group: disconnected head (x=0..10) and tail (x=20..35) sharing groupId "dragon_1"
+        val head1 = MeshPart(
+            id = "h1",
+            name = "Head",
+            stlFile = File("/tmp/h1.stl"),
+            triangleCount = 10,
+            bounds = BoundingBox(0f, 0f, 0f, 10f, 10f, 10f),
+            groupId = "dragon_1"
+        )
+        val tail1 = MeshPart(
+            id = "t1",
+            name = "Tail",
+            stlFile = File("/tmp/t1.stl"),
+            triangleCount = 10,
+            bounds = BoundingBox(20f, 2f, 0f, 35f, 8f, 10f),
+            groupId = "dragon_1"
+        )
+        // Duplicated dragon group starting at identical coordinates with groupId "dragon_2"
+        val head2 = head1.copy(id = "h2", groupId = "dragon_2")
+        val tail2 = tail1.copy(id = "t2", groupId = "dragon_2")
+
+        val res = PlateArranger.computeGroupArrange(
+            parts = listOf(head1, tail1, head2, tail2),
+            bedWidthMm = 256f,
+            bedDepthMm = 256f,
+            gapMm = 6f
+        )
+        assertTrue(res.fitsOnBed)
+        val s1 = res.shiftsByGroup.getValue("dragon_1")
+        val s2 = res.shiftsByGroup.getValue("dragon_2")
+
+        // Both parts of dragon_1 share the exact same shift s1, so head->tail relative gap (10mm) is preserved.
+        val g1MinX = head1.bounds.minX + s1.dx
+        val g1MaxX = tail1.bounds.maxX + s1.dx
+        val g1MinY = minOf(head1.bounds.minY, tail1.bounds.minY) + s1.dy
+        val g1MaxY = maxOf(head1.bounds.maxY, tail1.bounds.maxY) + s1.dy
+
+        val g2MinX = head2.bounds.minX + s2.dx
+        val g2MaxX = tail2.bounds.maxX + s2.dx
+        val g2MinY = minOf(head2.bounds.minY, tail2.bounds.minY) + s2.dy
+        val g2MaxY = maxOf(head2.bounds.maxY, tail2.bounds.maxY) + s2.dy
+
+        // Groups must not overlap in 2D
+        val separatedX = (g1MaxX + 5.9f <= g2MinX) || (g2MaxX + 5.9f <= g1MinX)
+        val separatedY = (g1MaxY + 5.9f <= g2MinY) || (g2MaxY + 5.9f <= g1MinY)
+        assertTrue(separatedX || separatedY)
+    }
+
+    @Test
+    fun stlUtils_translateStl_shiftsBinaryStlAndUpdatesBounds() {
+        val dir = Files.createTempDirectory("forge_translate_test").toFile()
+        try {
+            val inFile = File(dir, "in.stl")
+            val outFile = File(dir, "out.stl")
+            val tris = floatArrayOf(
+                0f, 0f, 0f,
+                10f, 0f, 0f,
+                0f, 5f, 4f
+            )
+            StlUtils.writeBinaryStl(inFile, "test", tris)
+            val shifted = StlUtils.translateStl(inFile, outFile, dx = 15f, dy = -3f, dz = 2f)
+            assertEquals(15f, shifted.minX, 0.001f)
+            assertEquals(25f, shifted.maxX, 0.001f)
+            assertEquals(-3f, shifted.minY, 0.001f)
+            assertEquals(2f, shifted.maxY, 0.001f)
+            assertEquals(2f, shifted.minZ, 0.001f)
+            assertEquals(6f, shifted.maxZ, 0.001f)
+        } finally {
+            dir.deleteRecursively()
         }
     }
 }

@@ -9,6 +9,7 @@ import com.forge.creator5.lan.Creator5Detail
 import com.forge.creator5.slicer.AdhesionMode
 import com.forge.creator5.slicer.BoundingBox
 import com.forge.creator5.slicer.BuiltInProfiles
+import com.forge.creator5.slicer.FilamentColorMatcher
 import com.forge.creator5.slicer.ForgeSlicerRunner
 import com.forge.creator5.slicer.GcodePreviewData
 import com.forge.creator5.slicer.GcodePreviewParser
@@ -17,9 +18,11 @@ import com.forge.creator5.slicer.MachineProfile
 import com.forge.creator5.slicer.MaterialPreset
 import com.forge.creator5.slicer.MeshPart
 import com.forge.creator5.slicer.PartTransform
+import com.forge.creator5.slicer.PlateArranger
 import com.forge.creator5.slicer.PrintProfile
 import com.forge.creator5.slicer.SliceConfig
 import com.forge.creator5.slicer.SliceResult
+import com.forge.creator5.slicer.SlicedModelStore
 import com.forge.creator5.slicer.SlicerProfileStore
 import com.forge.creator5.slicer.StlUtils
 import com.forge.creator5.slicer.SupportMode
@@ -57,6 +60,9 @@ data class SlicerUiState(
     val gcodePreview: GcodePreviewData? = null,
     val viewportMode: ViewportMode = ViewportMode.MODEL_3D,
     val maxVisibleLayer: Int = 0,
+    val selectedGroupId: String? = null,
+    val isArranging: Boolean = false,
+    val slicedLibraryVersion: Int = 0,
     val engineReady: Boolean = false,
     val engineInitError: String? = null,
     val errorMessage: String? = null
@@ -66,15 +72,26 @@ class SlicerViewModel(application: Application) : AndroidViewModel(application) 
 
     private val runner = ForgeSlicerRunner(application)
     private val profileStore = SlicerProfileStore(application)
+    val slicedModelStore = SlicedModelStore(application)
     private val workspaceDir = File(application.cacheDir, "forge_slicer_workspace").apply { mkdirs() }
 
     private val _uiState = MutableStateFlow(SlicerUiState())
     val uiState: StateFlow<SlicerUiState> = _uiState.asStateFlow()
 
+    private data class SourceModelRef(
+        val key: String,
+        val name: String,
+        val path: String?,
+        val sizeBytes: Long
+    )
+
     private var sliceJob: Job? = null
     private var source3mfFile: File? = null
     private var source3mfEligibleForNative: Boolean = false
+    private var currentSourceModel: SourceModelRef? = null
     private var machineManuallySelected = false
+    private var manualToolheadEdits = false
+    private var latestPrinterDetail: Creator5Detail? = null
 
     init {
         val allPrint = profileStore.allPrintProfiles()
@@ -273,6 +290,7 @@ class SlicerViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun assignToolhead(partId: String, toolhead: Int) {
+        manualToolheadEdits = true
         _uiState.update { state ->
             val maxToolIdx = (state.selectedMachineProfile.toolheadCount - 1).coerceAtLeast(0)
             state.copy(
@@ -286,16 +304,31 @@ class SlicerViewModel(application: Application) : AndroidViewModel(application) 
     fun removePart(partId: String) {
         source3mfEligibleForNative = false
         _uiState.update { state ->
-            state.copy(parts = state.parts.filterNot { it.id == partId }, sliceResult = null, saveStatusMessage = null)
+            val remaining = state.parts.filterNot { it.id == partId }
+            val nextGroup = state.selectedGroupId?.takeIf { gid -> remaining.any { it.groupId == gid } }
+                ?: remaining.firstOrNull()?.groupId
+            state.copy(
+                parts = remaining,
+                selectedGroupId = nextGroup,
+                sliceResult = null,
+                saveStatusMessage = null
+            )
         }
+    }
+
+    fun selectGroup(groupId: String) {
+        _uiState.update { it.copy(selectedGroupId = groupId) }
     }
 
     fun clearParts() {
         source3mfFile = null
         source3mfEligibleForNative = false
+        currentSourceModel = null
+        manualToolheadEdits = false
         _uiState.update {
             it.copy(
                 parts = emptyList(),
+                selectedGroupId = null,
                 transform = PartTransform(),
                 sliceResult = null,
                 saveStatusMessage = null,
@@ -307,20 +340,201 @@ class SlicerViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    /** Ensures all parts are assigned to loaded toolhead slots when the printer reports matlStationInfo. */
+    /**
+     * Duplicates the currently selected object group (all parts sharing its groupId, e.g. a flexy
+     * animal's disconnected segments) and auto-arranges all groups on the build plate without
+     * altering internal relative part positions within any group.
+     */
+    fun duplicateSelectedGroup() {
+        val snapshot = _uiState.value
+        if (snapshot.parts.isEmpty() || snapshot.isImporting || snapshot.isSlicing || snapshot.isArranging) return
+        val targetGroupId = snapshot.selectedGroupId
+            ?.takeIf { gid -> snapshot.parts.any { it.groupId == gid } }
+            ?: snapshot.parts.last().groupId
+        val sourceGroupParts = snapshot.parts.filter { it.groupId == targetGroupId }
+        if (sourceGroupParts.isEmpty()) return
+
+        source3mfEligibleForNative = false
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isArranging = true,
+                    errorMessage = null,
+                    sliceResult = null,
+                    saveStatusMessage = null,
+                    gcodePreview = null,
+                    viewportMode = ViewportMode.MODEL_3D
+                )
+            }
+
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val ts = System.currentTimeMillis()
+                    val dupDir = File(workspaceDir, "dup_$ts").apply { mkdirs() }
+                    val newGroupId = UUID.randomUUID().toString()
+                    val copyNumber = snapshot.parts.map { it.groupId }.distinct().size + 1
+
+                    val clonedParts = sourceGroupParts.mapIndexed { idx, part ->
+                        val outFile = File(dupDir, "copy_${idx}_${part.stlFile.name}")
+                        part.stlFile.copyTo(outFile, overwrite = true)
+                        val baseName = part.name.replace(Regex("\\s*\\(\\d+\\)$"), "")
+                        part.copy(
+                            id = UUID.randomUUID().toString(),
+                            name = "$baseName ($copyNumber)",
+                            stlFile = outFile,
+                            groupId = newGroupId
+                        )
+                    }
+
+                    val combined = snapshot.parts + clonedParts
+                    val machine = snapshot.selectedMachineProfile
+                    val gapMm = 6f / snapshot.transform.scaleFactor.coerceAtLeast(0.1f)
+                    val arrange = PlateArranger.computeGroupArrange(
+                        parts = combined,
+                        bedWidthMm = machine.bedWidthMm.toFloat(),
+                        bedDepthMm = machine.bedDepthMm.toFloat(),
+                        gapMm = gapMm
+                    )
+                    val arrangedParts = applyGroupShifts(combined, arrange.shiftsByGroup, File(dupDir, "arranged"))
+                    Triple(arrangedParts, newGroupId, arrange.fitsOnBed)
+                }
+            }
+
+            result.onSuccess { (arrangedParts, newGroupId, fits) ->
+                val machine = _uiState.value.selectedMachineProfile
+                _uiState.update {
+                    it.copy(
+                        isArranging = false,
+                        parts = arrangedParts,
+                        selectedGroupId = newGroupId,
+                        transform = it.transform.copy(offsetX = 0f, offsetY = 0f),
+                        errorMessage = if (fits) null else "Duplicated, but layout exceeds ${machine.bedWidthMm.toInt()}×${machine.bedDepthMm.toInt()} mm bed."
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update { it.copy(isArranging = false, errorMessage = err.message ?: "Duplicate failed") }
+            }
+        }
+    }
+
+    /**
+     * Auto-arranges all object groups on the build plate while keeping every part inside a group
+     * (e.g. disconnected flexy animal segments) in the exact same position relative to each other.
+     */
+    fun autoArrange() {
+        val snapshot = _uiState.value
+        if (snapshot.parts.isEmpty() || snapshot.isImporting || snapshot.isSlicing || snapshot.isArranging) return
+
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isArranging = true,
+                    errorMessage = null,
+                    sliceResult = null,
+                    saveStatusMessage = null,
+                    gcodePreview = null,
+                    viewportMode = ViewportMode.MODEL_3D
+                )
+            }
+
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val machine = snapshot.selectedMachineProfile
+                    val gapMm = 6f / snapshot.transform.scaleFactor.coerceAtLeast(0.1f)
+                    val arrange = PlateArranger.computeGroupArrange(
+                        parts = snapshot.parts,
+                        bedWidthMm = machine.bedWidthMm.toFloat(),
+                        bedDepthMm = machine.bedDepthMm.toFloat(),
+                        gapMm = gapMm
+                    )
+                    val outDir = File(workspaceDir, "arrange_${System.currentTimeMillis()}")
+                    val arrangedParts = applyGroupShifts(snapshot.parts, arrange.shiftsByGroup, outDir)
+                    val moved = arrange.shiftsByGroup.values.any {
+                        kotlin.math.abs(it.dx) > 0.001f || kotlin.math.abs(it.dy) > 0.001f || kotlin.math.abs(it.dz) > 0.001f
+                    }
+                    Triple(arrangedParts, moved, arrange.fitsOnBed)
+                }
+            }
+
+            result.onSuccess { (arrangedParts, moved, fits) ->
+                if (moved) {
+                    source3mfEligibleForNative = false
+                }
+                val machine = _uiState.value.selectedMachineProfile
+                _uiState.update {
+                    it.copy(
+                        isArranging = false,
+                        parts = arrangedParts,
+                        transform = it.transform.copy(offsetX = 0f, offsetY = 0f),
+                        errorMessage = if (fits) null else "Models exceed ${machine.bedWidthMm.toInt()}×${machine.bedDepthMm.toInt()} mm bed."
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update { it.copy(isArranging = false, errorMessage = err.message ?: "Auto arrange failed") }
+            }
+        }
+    }
+
+    private fun applyGroupShifts(
+        parts: List<MeshPart>,
+        shiftsByGroup: Map<String, PlateArranger.GroupShift>,
+        outDir: File
+    ): List<MeshPart> {
+        var dirCreated = false
+        return parts.mapIndexed { idx, part ->
+            val shift = shiftsByGroup[part.groupId] ?: return@mapIndexed part
+            if (kotlin.math.abs(shift.dx) <= 0.001f &&
+                kotlin.math.abs(shift.dy) <= 0.001f &&
+                kotlin.math.abs(shift.dz) <= 0.001f
+            ) {
+                return@mapIndexed part
+            }
+            if (!dirCreated) {
+                outDir.mkdirs()
+                dirCreated = true
+            }
+            val shiftedFile = File(outDir, "part_${idx}_${part.stlFile.name}")
+            val newBounds = StlUtils.translateStl(
+                inFile = part.stlFile,
+                outFile = shiftedFile,
+                dx = shift.dx,
+                dy = shift.dy,
+                dz = shift.dz
+            )
+            part.copy(stlFile = shiftedFile, bounds = newBounds)
+        }
+    }
+
+    /**
+     * Remaps imported parts to the closest loaded filament colors on the connected printer
+     * (unless the user already manually reassigned toolheads for the current plate).
+     */
     fun syncLoadedToolheads(detail: Creator5Detail?) {
+        latestPrinterDetail = detail
         val slots = detail?.matlStationInfo?.slotInfos ?: return
-        val maxToolIdx = (_uiState.value.selectedMachineProfile.toolheadCount - 1).coerceAtLeast(0)
+        val toolCount = _uiState.value.selectedMachineProfile.toolheadCount.coerceAtLeast(1)
+        val maxToolIdx = toolCount - 1
         val loadedTools = slots.filter { it.hasFilament }.map { (it.slotId - 1).coerceIn(0, maxToolIdx) }.sorted()
         if (loadedTools.isEmpty()) return
 
         _uiState.update { state ->
-            val remapped = state.parts.mapIndexed { idx, part ->
-                if (part.toolhead in loadedTools) part
-                else part.copy(toolhead = loadedTools[idx % loadedTools.size])
+            if (state.parts.isEmpty()) return@update state
+            val remapped = if (!manualToolheadEdits) {
+                FilamentColorMatcher.remapPartsToPrinterSlots(state.parts, slots, toolCount)
+            } else {
+                state.parts.mapIndexed { idx, part ->
+                    if (part.isNegativePart || part.toolhead in loadedTools) part
+                    else part.copy(toolhead = loadedTools[idx % loadedTools.size])
+                }
             }
             if (remapped == state.parts) state else state.copy(parts = remapped, sliceResult = null, saveStatusMessage = null)
         }
+    }
+
+    private fun remapPartsWithConnectedPrinter(parts: List<MeshPart>): List<MeshPart> {
+        val slots = latestPrinterDetail?.matlStationInfo?.slotInfos ?: return parts
+        val toolCount = _uiState.value.selectedMachineProfile.toolheadCount.coerceAtLeast(1)
+        return FilamentColorMatcher.remapPartsToPrinterSlots(parts, slots, toolCount)
     }
 
     fun importModelUri(uri: Uri) {
@@ -341,7 +555,8 @@ class SlicerViewModel(application: Application) : AndroidViewModel(application) 
                             saved3mf.outputStream().use { stream.copyTo(it, 64 * 1024) }
                         } ?: error("Unable to open .3mf stream")
                         candidate3mf = saved3mf
-                        ThreeMfImporter.import3mf(saved3mf, batchDir)
+                        val groupId = UUID.randomUUID().toString()
+                        ThreeMfImporter.import3mf(saved3mf, batchDir).map { it.copy(groupId = groupId) }
                     } else {
                         val outFile = File(workspaceDir, "${System.currentTimeMillis()}_$fileName")
                         resolver.openInputStream(uri)?.use { input ->
@@ -372,11 +587,34 @@ class SlicerViewModel(application: Application) : AndroidViewModel(application) 
                     if (plateWasEmpty && candidate3mf != null) {
                         source3mfFile = candidate3mf
                         source3mfEligibleForNative = true
+                        currentSourceModel = SourceModelRef(
+                            key = "$fileName|${candidate3mf!!.length()}",
+                            name = fileName,
+                            path = null,
+                            sizeBytes = candidate3mf!!.length()
+                        )
                     } else {
                         candidate3mf?.delete()
                         source3mfEligibleForNative = false
+                        if (plateWasEmpty) {
+                            val firstSize = newParts.firstOrNull()?.stlFile?.length() ?: 0L
+                            currentSourceModel = SourceModelRef(
+                                key = "$fileName|$firstSize",
+                                name = fileName,
+                                path = null,
+                                sizeBytes = firstSize
+                            )
+                        }
                     }
-                    _uiState.update { it.copy(isImporting = false, parts = it.parts + newParts) }
+                    manualToolheadEdits = false
+                    val mappedParts = remapPartsWithConnectedPrinter(newParts)
+                    _uiState.update {
+                        it.copy(
+                            isImporting = false,
+                            parts = it.parts + mappedParts,
+                            selectedGroupId = mappedParts.firstOrNull()?.groupId ?: it.selectedGroupId
+                        )
+                    }
                 }
             }.onFailure { err ->
                 candidate3mf?.delete()
@@ -412,7 +650,8 @@ class SlicerViewModel(application: Application) : AndroidViewModel(application) 
                             val saved3mf = File(workspaceDir, "source_${System.currentTimeMillis()}.3mf")
                             file.copyTo(saved3mf, overwrite = true)
                             candidate3mf = saved3mf
-                            ThreeMfImporter.import3mf(saved3mf, batchDir)
+                            val groupId = UUID.randomUUID().toString()
+                            ThreeMfImporter.import3mf(saved3mf, batchDir).map { it.copy(groupId = groupId) }
                         }
                         DetectedFileType.STL -> {
                             val summary = StlUtils.inspect(file)
@@ -441,8 +680,9 @@ class SlicerViewModel(application: Application) : AndroidViewModel(application) 
                                             val tmp3mf = File(extractDir, "nested_$idx.3mf")
                                             tmp3mf.outputStream().use { zip.copyTo(it) }
                                             val subDir = File(extractDir, "m3f_$idx")
+                                            val gid = UUID.randomUUID().toString()
                                             tmp3mf.inputStream().use {
-                                                extracted += ThreeMfImporter.import3mf(it, subDir)
+                                                extracted += ThreeMfImporter.import3mf(it, subDir).map { p -> p.copy(groupId = gid) }
                                             }
                                             tmp3mf.delete()
                                             idx++
@@ -481,6 +721,14 @@ class SlicerViewModel(application: Application) : AndroidViewModel(application) 
                         it.copy(isImporting = false, errorMessage = "No .stl or .3mf meshes found inside ${file.name}")
                     }
                 } else {
+                    if (replaceExisting) {
+                        currentSourceModel = SourceModelRef(
+                            key = file.absolutePath,
+                            name = file.name,
+                            path = file.absolutePath,
+                            sizeBytes = file.length()
+                        )
+                    }
                     if (replaceExisting && candidate3mf != null) {
                         source3mfFile = candidate3mf
                         source3mfEligibleForNative = true
@@ -489,10 +737,13 @@ class SlicerViewModel(application: Application) : AndroidViewModel(application) 
                         source3mfFile = if (replaceExisting) null else source3mfFile
                         source3mfEligibleForNative = false
                     }
+                    manualToolheadEdits = false
+                    val mappedParts = remapPartsWithConnectedPrinter(newParts)
                     _uiState.update { state ->
                         state.copy(
                             isImporting = false,
-                            parts = if (replaceExisting) newParts else state.parts + newParts
+                            parts = if (replaceExisting) mappedParts else state.parts + mappedParts,
+                            selectedGroupId = mappedParts.firstOrNull()?.groupId ?: state.selectedGroupId
                         )
                     }
                 }
@@ -524,9 +775,13 @@ class SlicerViewModel(application: Application) : AndroidViewModel(application) 
                 .firstOrNull { it.slotId == idx + 1 && it.hasFilament }
                 ?.materialColor
                 ?.ifBlank { null }
-            val modelHex = s.parts
-                .firstOrNull { it.toolhead == idx && !it.sourceColorHex.isNullOrBlank() }
-                ?.sourceColorHex
+            val modelHex = if (slots.isEmpty()) {
+                s.parts
+                    .firstOrNull { it.toolhead == idx && !it.sourceColorHex.isNullOrBlank() }
+                    ?.sourceColorHex
+            } else {
+                null
+            }
             ForgeSlicerRunner.normalizeHexColor(printerHex)
                 ?: ForgeSlicerRunner.normalizeHexColor(modelHex)
                 ?: ForgeSlicerRunner.DEFAULT_TOOLHEAD_COLORS[idx % ForgeSlicerRunner.DEFAULT_TOOLHEAD_COLORS.size]
@@ -567,13 +822,14 @@ class SlicerViewModel(application: Application) : AndroidViewModel(application) 
             // whenever slicing from STLs or falling back from a rotated multi-object .3mf.
             val bakedParts = if (native3mf == null || hasRotOrScale) {
                 withContext(Dispatchers.IO) {
+                    val printableParts = s.parts.filterNot { it.isNegativePart }.ifEmpty { s.parts }
                     val combined = BoundingBox(
-                        minX = s.parts.minOf { it.bounds.minX },
-                        minY = s.parts.minOf { it.bounds.minY },
-                        minZ = s.parts.minOf { it.bounds.minZ },
-                        maxX = s.parts.maxOf { it.bounds.maxX },
-                        maxY = s.parts.maxOf { it.bounds.maxY },
-                        maxZ = s.parts.maxOf { it.bounds.maxZ }
+                        minX = printableParts.minOf { it.bounds.minX },
+                        minY = printableParts.minOf { it.bounds.minY },
+                        minZ = printableParts.minOf { it.bounds.minZ },
+                        maxX = printableParts.maxOf { it.bounds.maxX },
+                        maxY = printableParts.maxOf { it.bounds.maxY },
+                        maxZ = printableParts.maxOf { it.bounds.maxZ }
                     )
                     val pivotX = (combined.minX + combined.maxX) / 2f
                     val pivotY = (combined.minY + combined.maxY) / 2f
@@ -627,8 +883,27 @@ class SlicerViewModel(application: Application) : AndroidViewModel(application) 
 
             result.onSuccess { sliceRes ->
                 _uiState.update { it.copy(sliceStage = "Building 3D layer preview...", sliceProgress = 0.99f) }
+                val sourceRef = currentSourceModel
+                val usedTools = s.parts.filterNot { it.isNegativePart }.map { it.toolhead }.distinct().sorted().ifEmpty { listOf(0) }
+                val usedColors = colors.filterKeys { it in usedTools }
                 val preview = withContext(Dispatchers.IO) {
-                    runCatching { GcodePreviewParser.parse(sliceRes.gcodeFile) }.getOrNull()
+                    val parsed = runCatching { GcodePreviewParser.parse(sliceRes.gcodeFile) }.getOrNull()
+                    if (sourceRef != null) {
+                        runCatching {
+                            slicedModelStore.saveSliceForModel(
+                                modelKey = sourceRef.key,
+                                modelName = sourceRef.name,
+                                modelPath = sourceRef.path,
+                                modelSizeBytes = sourceRef.sizeBytes,
+                                sourceGcodeFile = sliceRes.gcodeFile,
+                                sliceResult = sliceRes,
+                                usedToolheads = usedTools,
+                                toolColorsHex = usedColors,
+                                previewData = parsed
+                            )
+                        }
+                    }
+                    parsed
                 }
                 val topLayer = preview?.layers?.lastOrNull()?.layerIndex ?: 0
                 _uiState.update {
@@ -638,6 +913,7 @@ class SlicerViewModel(application: Application) : AndroidViewModel(application) 
                         sliceStage = "Ready to print or save",
                         sliceResult = sliceRes,
                         gcodePreview = preview,
+                        slicedLibraryVersion = if (sourceRef != null) it.slicedLibraryVersion + 1 else it.slicedLibraryVersion,
                         viewportMode = if (preview != null && preview.layers.isNotEmpty()) {
                             ViewportMode.SLICED_LAYERS
                         } else {

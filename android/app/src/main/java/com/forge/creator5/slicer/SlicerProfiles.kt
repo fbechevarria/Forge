@@ -73,8 +73,8 @@ data class MachineProfile(
     val maxJerkE: Double = 2.5,
     val wipeTowerX: Double = 205.0,
     val wipeTowerY: Double = 205.0,
-    val wipeTowerWidthMm: Double = 28.0,
-    val wipeTowerBrimWidthMm: Double = 5.0,
+    val wipeTowerWidthMm: Double = 18.0,
+    val wipeTowerBrimWidthMm: Double = 2.0,
     val pressureAdvance: Double = 0.025,
     val postProcessMode: GcodePostProcessMode = GcodePostProcessMode.FLASHFORGE_ORCA,
     val isBuiltIn: Boolean = true

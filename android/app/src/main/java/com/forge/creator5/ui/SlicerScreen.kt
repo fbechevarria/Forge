@@ -24,7 +24,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.Print
 import androidx.compose.material.icons.filled.Save
@@ -74,6 +76,9 @@ fun SlicerScreen(
     printerDetail: Creator5Detail?,
     onImportModel: () -> Unit,
     onClearAll: () -> Unit,
+    onDuplicateGroup: () -> Unit,
+    onAutoArrange: () -> Unit,
+    onSelectGroup: (String) -> Unit,
     onAssignToolhead: (String, Int) -> Unit,
     onRemovePart: (String) -> Unit,
     onSelectMachineProfile: (String) -> Unit,
@@ -115,9 +120,13 @@ fun SlicerScreen(
             .firstOrNull { it.slotId == idx + 1 && it.hasFilament }
             ?.materialColor
             ?.ifBlank { null }
-        val modelHex = state.parts.firstOrNull { it.toolhead == idx && !it.sourceColorHex.isNullOrBlank() }?.sourceColorHex
-        // Always render using the printer's actual loaded toolhead color when connected;
-        // fall back to the .3mf color only if the printer is offline.
+        val modelHex = if (slots.isEmpty()) {
+            state.parts.firstOrNull { it.toolhead == idx && !it.sourceColorHex.isNullOrBlank() }?.sourceColorHex
+        } else {
+            null
+        }
+        // Render using the printer's loaded toolhead colors when connected;
+        // fall back to the .3mf color only when offline.
         parseToolColor(printerHex ?: modelHex, idx)
     }
 
@@ -144,9 +153,34 @@ fun SlicerScreen(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
-                Button(onClick = onImportModel, enabled = !state.isImporting && !state.isSlicing) {
-                    Icon(Icons.Default.Add, contentDescription = null)
-                    Spacer(Modifier.width(6.dp))
+                when {
+                    state.parts.isEmpty() -> {
+                        Button(
+                            onClick = onImportModel,
+                            enabled = !state.isImporting && !state.isSlicing
+                        ) {
+                            Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Add")
+                        }
+                    }
+                    state.isSlicing -> {
+                        OutlinedButton(onClick = onCancelSlice) {
+                            Icon(Icons.Default.Close, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Cancel")
+                        }
+                    }
+                    else -> {
+                        Button(
+                            onClick = onSlice,
+                            enabled = !state.isImporting && !state.isArranging
+                        ) {
+                            Icon(Icons.Default.Layers, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Slice")
+                        }
+                    }
                 }
             }
         }
@@ -190,7 +224,9 @@ fun SlicerScreen(
                     slotColors = slotColors,
                     onViewportModeChange = onViewportModeChange,
                     onMaxVisibleLayerChange = onMaxVisibleLayerChange,
-                    onClearAll = onClearAll
+                    onClearAll = onClearAll,
+                    onDuplicateGroup = onDuplicateGroup,
+                    onAutoArrange = onAutoArrange
                 )
             }
         }
@@ -237,12 +273,15 @@ fun SlicerScreen(
                 }
             }
         } else {
+            val multiGroup = state.parts.map { it.groupId }.distinct().size > 1
             items(state.parts, key = { it.id }) { part ->
                 MeshPartCard(
                     part = part,
                     toolheadCount = toolCount,
                     slotColors = slotColors,
                     loadedToolheads = loadedToolheads,
+                    isSelectedGroup = multiGroup && part.groupId == state.selectedGroupId,
+                    onSelectGroup = { onSelectGroup(part.groupId) },
                     onAssignToolhead = { t -> onAssignToolhead(part.id, t) },
                     onRemove = { onRemovePart(part.id) }
                 )
@@ -387,12 +426,23 @@ private fun MeshPartCard(
     toolheadCount: Int,
     slotColors: List<Color>,
     loadedToolheads: Set<Int>,
+    isSelectedGroup: Boolean,
+    onSelectGroup: () -> Unit,
     onAssignToolhead: (Int) -> Unit,
     onRemove: () -> Unit
 ) {
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        modifier = Modifier.fillMaxWidth()
+        modifier = Modifier
+            .fillMaxWidth()
+            .then(
+                if (isSelectedGroup) {
+                    Modifier.border(1.dp, MaterialTheme.colorScheme.primary, RoundedCornerShape(12.dp))
+                } else {
+                    Modifier
+                }
+            )
+            .clickable(onClick = onSelectGroup)
     ) {
         Column(
             modifier = Modifier.padding(14.dp),
@@ -408,12 +458,12 @@ private fun MeshPartCard(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        part.sourceColorHex?.let { hex ->
+                        if (!part.isNegativePart) {
                             Box(
                                 modifier = Modifier
                                     .size(12.dp)
                                     .clip(CircleShape)
-                                    .background(parseToolColor(hex, part.toolhead))
+                                    .background(slotColors.getOrElse(part.toolhead) { Color.Gray })
                                     .border(1.dp, Color.White.copy(alpha = 0.6f), CircleShape)
                             )
                         }
@@ -722,7 +772,9 @@ private fun Viewport3DCard(
     slotColors: List<Color>,
     onViewportModeChange: (ViewportMode) -> Unit,
     onMaxVisibleLayerChange: (Int) -> Unit,
-    onClearAll: () -> Unit
+    onClearAll: () -> Unit,
+    onDuplicateGroup: () -> Unit,
+    onAutoArrange: () -> Unit
 ) {
     val hasSliced = state.gcodePreview != null && state.gcodePreview.layers.isNotEmpty()
     val totalLayers = state.gcodePreview?.layers?.size ?: 0
@@ -761,6 +813,38 @@ private fun Viewport3DCard(
                 }
             }
 
+            if (state.isSlicing) {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = state.sliceStage.ifBlank { "Slicing..." },
+                            style = MaterialTheme.typography.labelMedium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = "${(state.sliceProgress * 100).toInt()}%",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                    LinearProgressIndicator(
+                        progress = { state.sliceProgress },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            }
+
             val machine = state.selectedMachineProfile
             Box(
                 modifier = Modifier
@@ -787,6 +871,35 @@ private fun Viewport3DCard(
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
+
+            if (state.parts.isNotEmpty()) {
+                val actionsEnabled = !state.isImporting && !state.isSlicing && !state.isArranging
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = onDuplicateGroup,
+                        enabled = actionsEnabled,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Duplicate", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    OutlinedButton(
+                        onClick = onAutoArrange,
+                        enabled = actionsEnabled,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Default.GridView, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Auto Arrange", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+            }
 
             if (state.viewportMode == ViewportMode.SLICED_LAYERS && totalLayers > 0) {
                 val maxIdx = (totalLayers - 1).coerceAtLeast(0)

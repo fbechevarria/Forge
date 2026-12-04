@@ -13,7 +13,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Explore
+import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.Print
 import androidx.compose.material3.Icon
@@ -29,12 +29,11 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.zIndex
 import androidx.lifecycle.lifecycleScope
 import com.forge.creator5.lan.MaterialMappingEntry
 import com.forge.creator5.ui.ForgeTheme
-import com.forge.creator5.ui.ModelBrowserScreen
+import com.forge.creator5.ui.ModelsScreen
 import com.forge.creator5.ui.PrinterDashboardScreen
 import com.forge.creator5.ui.PrinterViewModel
 import com.forge.creator5.ui.SlicerScreen
@@ -85,7 +84,6 @@ class MainActivity : ComponentActivity() {
         setContent {
             ForgeTheme {
                 var selectedTab by rememberSaveable { mutableIntStateOf(0) }
-                var hasOpenedBrowser by rememberSaveable { mutableStateOf(false) }
                 val printerState by printerViewModel.uiState.collectAsState()
                 val slicerState by slicerViewModel.uiState.collectAsState()
 
@@ -102,10 +100,6 @@ class MainActivity : ComponentActivity() {
                     slicerViewModel.syncLoadedToolheads(printerState.detail)
                 }
 
-                if (selectedTab == 1 && !hasOpenedBrowser) {
-                    hasOpenedBrowser = true
-                }
-
                 Scaffold(
                     bottomBar = {
                         NavigationBar {
@@ -118,8 +112,8 @@ class MainActivity : ComponentActivity() {
                             NavigationBarItem(
                                 selected = selectedTab == 1,
                                 onClick = { selectedTab = 1 },
-                                icon = { Icon(Icons.Default.Explore, contentDescription = "Browse") },
-                                label = { Text("Browse") }
+                                icon = { Icon(Icons.Default.Folder, contentDescription = "Models") },
+                                label = { Text("Models") }
                             )
                             NavigationBarItem(
                                 selected = selectedTab == 2,
@@ -131,20 +125,24 @@ class MainActivity : ComponentActivity() {
                     }
                 ) { innerPadding ->
                     Box(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
-                        // Keep the Browse WebView mounted once opened so scroll position,
-                        // current page, and history never reload when switching tabs.
-                        if (hasOpenedBrowser) {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .zIndex(if (selectedTab == 1) 1f else -1f)
-                                    .alpha(if (selectedTab == 1) 1f else 0f)
-                            ) {
-                                ModelBrowserScreen(
-                                    isVisible = selectedTab == 1,
-                                    onModelDownloaded = { downloadedFile ->
-                                        slicerViewModel.importDownloadedFile(downloadedFile)
+                        if (selectedTab == 1) {
+                            Box(modifier = Modifier.fillMaxSize().zIndex(2f)) {
+                                ModelsScreen(
+                                    slicedModelStore = slicerViewModel.slicedModelStore,
+                                    libraryVersion = slicerState.slicedLibraryVersion,
+                                    printerDetail = printerState.detail,
+                                    onOpenInSlicer = { modelFile ->
+                                        slicerViewModel.importDownloadedFile(modelFile)
                                         selectedTab = 2
+                                    },
+                                    onPrintPairedGcode = { gcodeFile, mappings, toolCnt ->
+                                        selectedTab = 0
+                                        printerViewModel.uploadFileUri(
+                                            uri = Uri.fromFile(gcodeFile),
+                                            materialMappings = mappings,
+                                            gcodeToolCnt = toolCnt,
+                                            printNowOverride = true
+                                        )
                                     }
                                 )
                             }
@@ -177,6 +175,9 @@ class MainActivity : ComponentActivity() {
                                     printerDetail = printerState.detail,
                                     onImportModel = { pickModelLauncher.launch(arrayOf("*/*")) },
                                     onClearAll = slicerViewModel::clearParts,
+                                    onDuplicateGroup = slicerViewModel::duplicateSelectedGroup,
+                                    onAutoArrange = slicerViewModel::autoArrange,
+                                    onSelectGroup = slicerViewModel::selectGroup,
                                     onAssignToolhead = slicerViewModel::assignToolhead,
                                     onRemovePart = slicerViewModel::removePart,
                                     onSelectMachineProfile = { id -> slicerViewModel.selectMachineProfile(id) },

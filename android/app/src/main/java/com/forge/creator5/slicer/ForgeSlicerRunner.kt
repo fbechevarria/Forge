@@ -304,7 +304,12 @@ class ForgeSlicerRunner(private val context: Context) {
                 "wipe_tower_x" to m.wipeTowerX.toInt().toString(),
                 "wipe_tower_y" to m.wipeTowerY.toInt().toString(),
                 "wipe_tower_width" to m.wipeTowerWidthMm.toInt().toString(),
-                "wipe_tower_brim_width" to m.wipeTowerBrimWidthMm.toInt().toString()
+                "wipe_tower_brim_width" to m.wipeTowerBrimWidthMm.toInt().toString(),
+                "wipe_tower_no_sparse_layers" to "1",
+                "wipe_tower_cone_angle" to "25",
+                "wipe_tower_bridging" to "10",
+                "wipe_tower_extra_spacing" to "120%",
+                "wipe_tower_extra_flow" to "100%"
             )
 
             when (p.adhesion) {
@@ -1105,9 +1110,7 @@ class ForgeSlicerRunner(private val context: Context) {
 
                 if (model == null) {
                     writeAssembly3mf(config.parts, tempAssemblyFile, maxToolheads = toolCount)
-                    val loaded = ForgeSlicer.loadModel(tempAssemblyFile)
-                    applyToolheadsToNativeModel(loaded, loaded.objects, config.parts, toolCount)
-                    model = loaded
+                    model = ForgeSlicer.loadModel(tempAssemblyFile)
                 }
 
                 coroutineContext.ensureActive()

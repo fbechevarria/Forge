@@ -182,6 +182,79 @@ object StlUtils {
     }
 
     /**
+     * Translates an STL file by (dx, dy, dz) into [outFile], preserving internal geometry
+     * and returning the new bounding box. Fast O(1)-memory streaming for binary STLs.
+     */
+    fun translateStl(
+        inFile: File,
+        outFile: File,
+        dx: Float,
+        dy: Float,
+        dz: Float
+    ): BoundingBox {
+        if (dx == 0f && dy == 0f && dz == 0f) {
+            if (inFile.absolutePath != outFile.absolutePath) {
+                inFile.copyTo(outFile, overwrite = true)
+            }
+            return inspect(outFile).bounds
+        }
+        val len = inFile.length()
+        if (len >= 84) {
+            val header = ByteArray(84)
+            FileInputStream(inFile).use { it.read(header) }
+            val triCount = ByteBuffer.wrap(header, 80, 4).order(ByteOrder.LITTLE_ENDIAN).int
+            if (triCount > 0 && 84L + triCount.toLong() * 50L == len) {
+                var minX = Float.POSITIVE_INFINITY; var minY = Float.POSITIVE_INFINITY; var minZ = Float.POSITIVE_INFINITY
+                var maxX = Float.NEGATIVE_INFINITY; var maxY = Float.NEGATIVE_INFINITY; var maxZ = Float.NEGATIVE_INFINITY
+                val triBuf = ByteArray(50)
+                val bb = ByteBuffer.wrap(triBuf).order(ByteOrder.LITTLE_ENDIAN)
+
+                BufferedInputStream(FileInputStream(inFile), 64 * 1024).use { input ->
+                    input.skip(84)
+                    BufferedOutputStream(FileOutputStream(outFile), 64 * 1024).use { out ->
+                        out.write(header)
+                        repeat(triCount) {
+                            var offset = 0
+                            while (offset < 50) {
+                                val r = input.read(triBuf, offset, 50 - offset)
+                                if (r <= 0) break
+                                offset += r
+                            }
+                            if (offset == 50) {
+                                for (v in 0 until 3) {
+                                    val base = 12 + v * 12
+                                    val x = bb.getFloat(base) + dx
+                                    val y = bb.getFloat(base + 4) + dy
+                                    val z = bb.getFloat(base + 8) + dz
+                                    bb.putFloat(base, x)
+                                    bb.putFloat(base + 4, y)
+                                    bb.putFloat(base + 8, z)
+                                    if (x < minX) minX = x; if (x > maxX) maxX = x
+                                    if (y < minY) minY = y; if (y > maxY) maxY = y
+                                    if (z < minZ) minZ = z; if (z > maxZ) maxZ = z
+                                }
+                                out.write(triBuf)
+                            }
+                        }
+                    }
+                }
+                return safeBounds(minX, minY, minZ, maxX, maxY, maxZ)
+            }
+        }
+        return writeTransformedBinaryStl(
+            inFile = inFile,
+            outFile = outFile,
+            pivotX = 0f,
+            pivotY = 0f,
+            pivotZ = 0f,
+            transform = PartTransform(offsetX = dx, offsetY = dy),
+            dropMinZ = -dz,
+            bedCenterX = 0f,
+            bedCenterY = 0f
+        )
+    }
+
+    /**
      * Streams a binary or ASCII STL through (center -> scale -> rotate X/Y/Z -> drop Z=0 -> translate to bed X/Y)
      * in O(1) memory, producing a binary STL at the exact orientation, scale, and position shown in 3D.
      */
