@@ -9,9 +9,10 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Layers
@@ -24,12 +25,11 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.zIndex
 import androidx.lifecycle.lifecycleScope
 import com.forge.creator5.lan.MaterialMappingEntry
 import com.forge.creator5.ui.ForgeTheme
@@ -83,14 +83,17 @@ class MainActivity : ComponentActivity() {
         handleIncomingIntent(intent)
         setContent {
             ForgeTheme {
-                var selectedTab by rememberSaveable { mutableIntStateOf(0) }
+                val pagerState = rememberPagerState(pageCount = { 3 })
+                val scope = rememberCoroutineScope()
+                val selectedTab = pagerState.currentPage
+                var showMakerWorld by rememberSaveable { mutableStateOf(false) }
                 val printerState by printerViewModel.uiState.collectAsState()
                 val slicerState by slicerViewModel.uiState.collectAsState()
 
                 LaunchedEffect(pendingSwitchToSlicer) {
                     if (pendingSwitchToSlicer) {
                         pendingSwitchToSlicer = false
-                        selectedTab = 2
+                        pagerState.animateScrollToPage(2)
                     }
                 }
 
@@ -105,72 +108,80 @@ class MainActivity : ComponentActivity() {
                         NavigationBar {
                             NavigationBarItem(
                                 selected = selectedTab == 0,
-                                onClick = { selectedTab = 0 },
+                                onClick = { scope.launch { pagerState.animateScrollToPage(0) } },
                                 icon = { Icon(Icons.Default.Print, contentDescription = "Printer") },
                                 label = { Text("Printer") }
                             )
                             NavigationBarItem(
                                 selected = selectedTab == 1,
-                                onClick = { selectedTab = 1 },
+                                onClick = {
+                                    if (selectedTab == 1 && showMakerWorld) {
+                                        showMakerWorld = false
+                                    } else {
+                                        scope.launch { pagerState.animateScrollToPage(1) }
+                                    }
+                                },
                                 icon = { Icon(Icons.Default.Folder, contentDescription = "Models") },
                                 label = { Text("Models") }
                             )
                             NavigationBarItem(
                                 selected = selectedTab == 2,
-                                onClick = { selectedTab = 2 },
+                                onClick = { scope.launch { pagerState.animateScrollToPage(2) } },
                                 icon = { Icon(Icons.Default.Layers, contentDescription = "Slicer") },
                                 label = { Text("Slicer") }
                             )
                         }
                     }
                 ) { innerPadding ->
-                    Box(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
-                        if (selectedTab == 1) {
-                            Box(modifier = Modifier.fillMaxSize().zIndex(2f)) {
-                                ModelsScreen(
-                                    slicedModelStore = slicerViewModel.slicedModelStore,
-                                    libraryVersion = slicerState.slicedLibraryVersion,
-                                    printerDetail = printerState.detail,
-                                    onOpenInSlicer = { modelFile ->
-                                        slicerViewModel.importDownloadedFile(modelFile)
-                                        selectedTab = 2
-                                    },
-                                    onPrintPairedGcode = { gcodeFile, mappings, toolCnt ->
-                                        selectedTab = 0
-                                        printerViewModel.uploadFileUri(
-                                            uri = Uri.fromFile(gcodeFile),
-                                            materialMappings = mappings,
-                                            gcodeToolCnt = toolCnt,
-                                            printNowOverride = true
-                                        )
-                                    }
-                                )
-                            }
-                        }
+                    HorizontalPager(
+                        state = pagerState,
+                        userScrollEnabled = !(selectedTab == 1 && showMakerWorld),
+                        beyondViewportPageCount = 1,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(innerPadding)
+                    ) { page ->
+                        when (page) {
+                            1 -> ModelsScreen(
+                                slicedModelStore = slicerViewModel.slicedModelStore,
+                                libraryVersion = slicerState.slicedLibraryVersion,
+                                printerDetail = printerState.detail,
+                                showMakerWorld = showMakerWorld,
+                                onShowMakerWorldChange = { showMakerWorld = it },
+                                onOpenInSlicer = { modelFile ->
+                                    slicerViewModel.importDownloadedFile(modelFile)
+                                    scope.launch { pagerState.animateScrollToPage(2) }
+                                },
+                                onPrintPairedGcode = { gcodeFile, mappings, toolCnt ->
+                                    scope.launch { pagerState.animateScrollToPage(0) }
+                                    printerViewModel.uploadFileUri(
+                                        uri = Uri.fromFile(gcodeFile),
+                                        materialMappings = mappings,
+                                        gcodeToolCnt = toolCnt,
+                                        printNowOverride = true
+                                    )
+                                }
+                            )
 
-                        if (selectedTab == 0) {
-                            Box(modifier = Modifier.fillMaxSize().zIndex(2f)) {
-                                PrinterDashboardScreen(
-                                    state = printerState,
-                                    onIpChange = printerViewModel::updateIp,
-                                    onSerialChange = printerViewModel::updateSerial,
-                                    onCheckCodeChange = printerViewModel::updateCheckCode,
-                                    onDiscover = printerViewModel::discoverPrinters,
-                                    onConnect = printerViewModel::connect,
-                                    onRefresh = printerViewModel::refreshNow,
-                                    onCameraLightChange = printerViewModel::setCameraLight,
-                                    onJobAction = printerViewModel::sendJobAction,
-                                    onClearPlatform = printerViewModel::clearPlatform,
-                                    onPreheat = printerViewModel::preheat,
-                                    onCooldown = printerViewModel::cooldownAll,
-                                    onSetSpeed = printerViewModel::setPrintSpeed,
-                                    onLoadPrinterFiles = printerViewModel::loadPrinterFiles,
-                                    onPrintStoredFile = printerViewModel::printStoredFile
-                                )
-                            }
-                        } else if (selectedTab == 2) {
-                            Box(modifier = Modifier.fillMaxSize().zIndex(2f)) {
-                                SlicerScreen(
+                            0 -> PrinterDashboardScreen(
+                                state = printerState,
+                                onIpChange = printerViewModel::updateIp,
+                                onSerialChange = printerViewModel::updateSerial,
+                                onCheckCodeChange = printerViewModel::updateCheckCode,
+                                onDiscover = printerViewModel::discoverPrinters,
+                                onConnect = printerViewModel::connect,
+                                onRefresh = printerViewModel::refreshNow,
+                                onCameraLightChange = printerViewModel::setCameraLight,
+                                onJobAction = printerViewModel::sendJobAction,
+                                onClearPlatform = printerViewModel::clearPlatform,
+                                onPreheat = printerViewModel::preheat,
+                                onCooldown = printerViewModel::cooldownAll,
+                                onSetSpeed = printerViewModel::setPrintSpeed,
+                                onLoadPrinterFiles = printerViewModel::loadPrinterFiles,
+                                onPrintStoredFile = printerViewModel::printStoredFile
+                            )
+
+                            2 -> SlicerScreen(
                                     state = slicerState,
                                     printerDetail = printerState.detail,
                                     onImportModel = { pickModelLauncher.launch(arrayOf("*/*")) },
@@ -216,7 +227,7 @@ class MainActivity : ComponentActivity() {
                                                 slotMaterialColor = slotColor
                                             )
                                         }
-                                        selectedTab = 0
+                                        scope.launch { pagerState.animateScrollToPage(0) }
                                         printerViewModel.uploadFileUri(
                                             uri = Uri.fromFile(file),
                                             materialMappings = mappings,
@@ -229,7 +240,6 @@ class MainActivity : ComponentActivity() {
                                         saveGcodeLauncher.launch(file.name)
                                     }
                                 )
-                            }
                         }
                     }
                 }

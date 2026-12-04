@@ -122,6 +122,27 @@ class SlicedModelStore(context: Context) {
     }
 
     @Synchronized
+    fun deleteSliceForModel(file: File) {
+        val current = loadIndex().records.toMutableList()
+        val iterator = current.iterator()
+        var changed = false
+        while (iterator.hasNext()) {
+            val rec = iterator.next()
+            val matches = rec.modelPath == file.absolutePath ||
+                (rec.modelName == file.name && rec.modelSizeBytes == file.length())
+            if (matches) {
+                File(libraryDir, rec.gcodeFileName).delete()
+                rec.thumbnailFileName?.let { File(libraryDir, it).delete() }
+                iterator.remove()
+                changed = true
+            }
+        }
+        if (changed) {
+            saveIndex(SlicedModelIndex(current))
+        }
+    }
+
+    @Synchronized
     fun allValidRecords(): Map<String, Pair<SavedSliceRecord, File>> {
         val map = linkedMapOf<String, Pair<SavedSliceRecord, File>>()
         for (rec in loadIndex().records) {

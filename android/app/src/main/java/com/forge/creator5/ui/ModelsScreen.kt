@@ -27,9 +27,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.Print
+import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.AlertDialog
@@ -53,6 +55,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -75,6 +78,7 @@ import com.forge.creator5.slicer.SavedSliceMatch
 import com.forge.creator5.slicer.SavedSliceRecord
 import com.forge.creator5.slicer.SlicedModelStore
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.text.SimpleDateFormat
@@ -91,11 +95,14 @@ fun ModelsScreen(
     slicedModelStore: SlicedModelStore,
     libraryVersion: Int,
     printerDetail: Creator5Detail?,
+    showMakerWorld: Boolean,
+    onShowMakerWorldChange: (Boolean) -> Unit,
     onOpenInSlicer: (File) -> Unit,
     onPrintPairedGcode: (File, List<MaterialMappingEntry>, Int) -> Unit
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
+    val scope = rememberCoroutineScope()
 
     var hasAllFilesAccess by remember { mutableStateOf(checkAllFilesAccess()) }
     var refreshTick by remember { mutableIntStateOf(0) }
@@ -103,6 +110,7 @@ fun ModelsScreen(
     var items by remember { mutableStateOf<List<DownloadModelItem>>(emptyList()) }
     var searchQuery by remember { mutableStateOf("") }
     var pendingPrintItem by remember { mutableStateOf<DownloadModelItem?>(null) }
+    var pendingDeleteItem by remember { mutableStateOf<DownloadModelItem?>(null) }
 
     val filteredItems = remember(items, searchQuery) {
         val q = searchQuery.trim()
@@ -133,6 +141,24 @@ fun ModelsScreen(
         isScanning = false
     }
 
+    if (showMakerWorld) {
+        ModelBrowserScreen(
+            isVisible = true,
+            initialUrl = "https://makerworld.com/en",
+            saveToDownloads = true,
+            onClose = {
+                onShowMakerWorldChange(false)
+                refreshTick++
+            },
+            onModelDownloaded = { downloadedFile ->
+                onShowMakerWorldChange(false)
+                refreshTick++
+                onOpenInSlicer(downloadedFile)
+            }
+        )
+        return
+    }
+
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(16.dp),
@@ -159,8 +185,13 @@ fun ModelsScreen(
                     )
                 }
                 if (hasAllFilesAccess) {
-                    IconButton(onClick = { refreshTick++ }, enabled = !isScanning) {
-                        Icon(Icons.Default.Refresh, contentDescription = "Refresh Downloads")
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(onClick = { onShowMakerWorldChange(true) }) {
+                            Icon(Icons.Default.Public, contentDescription = "Browse MakerWorld")
+                        }
+                        IconButton(onClick = { refreshTick++ }, enabled = !isScanning) {
+                            Icon(Icons.Default.Refresh, contentDescription = "Refresh Downloads")
+                        }
                     }
                 }
             }
@@ -294,7 +325,8 @@ fun ModelsScreen(
                 DownloadModelCard(
                     item = item,
                     onOpenInSlicer = { onOpenInSlicer(item.file) },
-                    onPrint = { pendingPrintItem = item }
+                    onPrint = { pendingPrintItem = item },
+                    onDelete = { pendingDeleteItem = item }
                 )
             }
         }
@@ -315,13 +347,47 @@ fun ModelsScreen(
             )
         }
     }
+
+    pendingDeleteItem?.let { item ->
+        AlertDialog(
+            onDismissRequest = { pendingDeleteItem = null },
+            title = { Text("Delete Model?", fontWeight = FontWeight.Bold) },
+            text = {
+                val extra = if (item.pairedSlice != null) " and its paired sliced G-code" else ""
+                Text("Delete ${item.file.name}$extra from Downloads?")
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val target = item
+                        pendingDeleteItem = null
+                        scope.launch(Dispatchers.IO) {
+                            slicedModelStore.deleteSliceForModel(target.file)
+                            target.file.delete()
+                            withContext(Dispatchers.Main) {
+                                refreshTick++
+                            }
+                        }
+                    }
+                ) {
+                    Text("Delete")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDeleteItem = null }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
 }
 
 @Composable
 private fun DownloadModelCard(
     item: DownloadModelItem,
     onOpenInSlicer: () -> Unit,
-    onPrint: () -> Unit
+    onPrint: () -> Unit,
+    onDelete: () -> Unit
 ) {
     val file = item.file
     val ext = file.extension.uppercase(Locale.US)
@@ -446,7 +512,8 @@ private fun DownloadModelCard(
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
                     OutlinedButton(
                         onClick = onOpenInSlicer,
@@ -457,6 +524,7 @@ private fun DownloadModelCard(
                         Spacer(Modifier.width(6.dp))
                         Text("Slice Again", maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
+                   
                     Button(
                         onClick = onPrint,
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
@@ -466,16 +534,36 @@ private fun DownloadModelCard(
                         Spacer(Modifier.width(6.dp))
                         Text("Print", maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
+                     IconButton(onClick = onDelete) {
+                        Icon(
+                            Icons.Default.Delete,
+                            contentDescription = "Delete model and G-code",
+                            tint = Color(0xFFFCA5A5)
+                        )
+                    }
                 }
             } else {
-                Button(
-                    onClick = onOpenInSlicer,
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                    modifier = Modifier.fillMaxWidth()
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Icon(Icons.Default.Layers, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Load & Slice")
+                    Button(
+                        onClick = onOpenInSlicer,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Default.Layers, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Load & Slice")
+                    }
+                    IconButton(onClick = onDelete) {
+                        Icon(
+                            Icons.Default.Delete,
+                            contentDescription = "Delete model",
+                            tint = Color(0xFFFCA5A5)
+                        )
+                    }
                 }
             }
         }

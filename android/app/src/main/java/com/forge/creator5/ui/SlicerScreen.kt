@@ -263,9 +263,9 @@ fun SlicerScreen(
                             modifier = Modifier.size(36.dp),
                             tint = MaterialTheme.colorScheme.primary
                         )
-                        Text("No models on build plate", fontWeight = FontWeight.SemiBold)
+                        Text("Load a model", fontWeight = FontWeight.SemiBold)
                         Text(
-                            "Import a single .stl, multiple .stl parts, or a multi-color .3mf to assign Creator 5 toolheads (T0–T3).",
+                            "Import your model to the build plate.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )

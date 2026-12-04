@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.net.Uri
+import android.os.Environment
 import android.util.Base64
 import android.view.View
 import android.webkit.CookieManager
@@ -26,6 +27,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.OpenInBrowser
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.Card
@@ -92,12 +94,15 @@ private fun openInChrome(context: Context, url: String) {
 @Composable
 fun ModelBrowserScreen(
     isVisible: Boolean,
+    initialUrl: String = URL_MAKERWORLD,
+    saveToDownloads: Boolean = false,
+    onClose: (() -> Unit)? = null,
     onModelDownloaded: (File) -> Unit
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    var selectedSite by remember { mutableIntStateOf(0) } // 0 = Printables, 1 = MakerWorld
+    var selectedSite by remember { mutableIntStateOf(if (initialUrl.contains("makerworld", ignoreCase = true)) 1 else 0) }
     var pageProgress by remember { mutableIntStateOf(0) }
     var isDownloading by remember { mutableStateOf(false) }
     var downloadProgress by remember { mutableFloatStateOf(0f) }
@@ -106,8 +111,13 @@ fun ModelBrowserScreen(
 
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
 
-    val downloadDir = remember {
-        File(context.cacheDir, "forge_web_downloads").apply { mkdirs() }
+    val downloadDir = remember(saveToDownloads) {
+        val publicDownloads = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+        if (saveToDownloads && publicDownloads != null && (publicDownloads.exists() || publicDownloads.mkdirs()) && publicDownloads.canWrite()) {
+            publicDownloads
+        } else {
+            File(context.cacheDir, "forge_web_downloads").apply { mkdirs() }
+        }
     }
 
     val httpClient = remember {
@@ -171,7 +181,11 @@ fun ModelBrowserScreen(
                             headerDisp,
                             body.contentType()?.toString() ?: mimeType
                         )
-                        val outFile = File(downloadDir, "${System.currentTimeMillis()}_$finalName")
+                        val outFile = if (saveToDownloads) {
+                            uniqueDownloadFile(downloadDir, finalName)
+                        } else {
+                            File(downloadDir, "${System.currentTimeMillis()}_$finalName")
+                        }
 
                         body.byteStream().use { input ->
                             outFile.outputStream().use { output ->
@@ -242,15 +256,6 @@ fun ModelBrowserScreen(
                 }
                 IconButton(onClick = { webViewRef?.reload() }) {
                     Icon(Icons.Default.Refresh, contentDescription = "Reload")
-                }
-                IconButton(
-                    onClick = {
-                        val targetUrl = webViewRef?.url?.takeIf { it.startsWith("http") }
-                            ?: if (selectedSite == 0) URL_PRINTABLES else URL_MAKERWORLD
-                        openInChrome(context, targetUrl)
-                    }
-                ) {
-                    Icon(Icons.Default.OpenInBrowser, contentDescription = "Open in Chrome")
                 }
             }
         }
@@ -325,7 +330,12 @@ fun ModelBrowserScreen(
                                     if (base64Part.isBlank()) return
                                     scope.launch(Dispatchers.IO) {
                                         val bytes = Base64.decode(base64Part, Base64.DEFAULT)
-                                        val outFile = File(downloadDir, "${System.currentTimeMillis()}_${sanitizeFileName(fileName)}")
+                                        val cleanName = sanitizeFileName(fileName)
+                                        val outFile = if (saveToDownloads) {
+                                            uniqueDownloadFile(downloadDir, cleanName)
+                                        } else {
+                                            File(downloadDir, "${System.currentTimeMillis()}_$cleanName")
+                                        }
                                         outFile.writeBytes(bytes)
                                         withContext(Dispatchers.Main) {
                                             onModelDownloaded(outFile)
@@ -362,7 +372,7 @@ fun ModelBrowserScreen(
                             startAuthenticatedDownload(url, userAgent, contentDisposition, mimeType)
                         }
 
-                        loadUrl(URL_PRINTABLES)
+                        loadUrl(initialUrl)
                         webViewRef = this
                     }
                 },
@@ -418,5 +428,19 @@ private fun resolveDownloadFileName(
 private fun sanitizeFileName(raw: String): String {
     val cleaned = raw.replace(Regex("[^A-Za-z0-9._-]"), "_")
     return cleaned.ifBlank { "model.3mf" }
+}
+
+private fun uniqueDownloadFile(dir: File, fileName: String): File {
+    val sanitized = sanitizeFileName(fileName)
+    val base = sanitized.substringBeforeLast('.', sanitized)
+    val ext = sanitized.substringAfterLast('.', "")
+    var candidate = File(dir, sanitized)
+    var counter = 1
+    while (candidate.exists()) {
+        val nextName = if (ext.isNotBlank()) "${base}_$counter.$ext" else "${base}_$counter"
+        candidate = File(dir, nextName)
+        counter++
+    }
+    return candidate
 }
 
