@@ -1396,33 +1396,76 @@ class ThreeMfAndSlicerTest {
     }
 
     @Test
-    fun gcodePreviewParser_capsHighArcCountFilesWithinMemoryBudget() {
-        val tempFile = Files.createTempFile("forge_high_arc_", ".gcode").toFile()
+    fun modelComplexityAnalyzer_flagsLargeModelsAndHighLayerCountsWithoutFalsePositives() {
+        val smallPart = MeshPart(
+            id = "s1",
+            name = "SmallCube",
+            stlFile = File("/tmp/s1.stl"),
+            triangleCount = 12_000,
+            bounds = BoundingBox(0f, 0f, 0f, 40f, 40f, 30f)
+        )
+        assertNull(
+            ModelComplexityAnalyzer.analyzeModel(
+                parts = listOf(smallPart),
+                transform = PartTransform(),
+                printProfile = BuiltInProfiles.STANDARD
+            )
+        )
+
+        val tannenbaumPart = MeshPart(
+            id = "tb1",
+            name = "Tannenbaum",
+            stlFile = File("/tmp/tb1.stl"),
+            triangleCount = 7_354,
+            bounds = BoundingBox(71.97f, 59.0f, 0f, 184.03f, 197.0f, 55.0f)
+        )
+        val fineWarning = ModelComplexityAnalyzer.analyzeModel(
+            parts = listOf(tannenbaumPart),
+            transform = PartTransform(),
+            printProfile = BuiltInProfiles.FINE
+        )
+        assertTrue(fineWarning != null && fineWarning.isHighRisk)
+        assertTrue(fineWarning!!.message.contains("459 layers") || fineWarning.message.contains("458 layers"))
+        assertTrue(fineWarning.message.contains("unstable"))
+
+        val highPolyPart = smallPart.copy(triangleCount = 500_000)
+        val polyWarning = ModelComplexityAnalyzer.analyzeModel(
+            parts = listOf(highPolyPart),
+            transform = PartTransform(),
+            printProfile = BuiltInProfiles.STANDARD
+        )
+        assertTrue(polyWarning != null && polyWarning.isHighRisk)
+    }
+
+    @Test
+    fun modelComplexityAnalyzer_detectsHeavyArcGcodeAndSkipsUnsafePreview() {
+        val dir = Files.createTempDirectory("forge_gcode_complexity").toFile()
         try {
-            tempFile.bufferedWriter().use { out ->
-                out.write("M83\nT0\n")
-                for (layer in 0 until 100) {
-                    val z = 0.2f + layer * 0.2f
-                    out.write(";LAYER_CHANGE\n;Z:${"%.2f".format(java.util.Locale.US, z)}\n")
-                    out.write(";TYPE:External perimeter\n")
-                    out.write("G0 X120 Y120 Z${"%.2f".format(java.util.Locale.US, z)}\n")
-                    for (a in 0 until 300) {
-                        if (a % 2 == 0) {
-                            out.write("G2 X130 Y130 I10 J0 E0.5\n")
-                        } else {
-                            out.write("G3 X120 Y120 I0 J-10 E0.5\n")
-                        }
-                    }
+            val smallGcode = File(dir, "small.gcode")
+            smallGcode.writeText(
+                """
+                M83
+                G1 X20 Y20 E1.0
+                G2 X30 Y30 I10 J0 E0.8
+                """.trimIndent()
+            )
+            val smallRes = ModelComplexityAnalyzer.analyzeSlicedGcode(smallGcode, layerCount = 20)
+            assertFalse(smallRes.skipHeavy3dPreview)
+            assertNull(smallRes.warningMessage)
+
+            val heavyArcGcode = File(dir, "heavy_arcs.gcode")
+            heavyArcGcode.bufferedWriter().use { out ->
+                out.write("M83\n")
+                repeat(85_000) {
+                    out.write("G2 X120 Y120 I5 J5 E0.2\n")
                 }
             }
-            val preview = GcodePreviewParser.parse(tempFile)
-            assertEquals(100, preview.layers.size)
-            assertTrue(
-                "totalSegments=${preview.totalSegments} must be capped cleanly for GPU",
-                preview.totalSegments in 10_000..160_000
-            )
+            val heavyRes = ModelComplexityAnalyzer.analyzeSlicedGcode(heavyArcGcode, layerCount = 300)
+            assertTrue(heavyRes.skipHeavy3dPreview)
+            assertTrue(heavyRes.arcMoveCount == 85_000)
+            assertTrue(heavyRes.warningMessage?.contains("3D layer preview was skipped") == true)
         } finally {
-            tempFile.delete()
+            dir.deleteRecursively()
         }
     }
 }

@@ -17,6 +17,7 @@ import com.forge.creator5.slicer.InfillPattern
 import com.forge.creator5.slicer.MachineProfile
 import com.forge.creator5.slicer.MaterialPreset
 import com.forge.creator5.slicer.MeshPart
+import com.forge.creator5.slicer.ModelComplexityAnalyzer
 import com.forge.creator5.slicer.PartTransform
 import com.forge.creator5.slicer.PlateArranger
 import com.forge.creator5.slicer.PrintProfile
@@ -70,7 +71,8 @@ data class SlicerUiState(
     val slicedLibraryVersion: Int = 0,
     val engineReady: Boolean = false,
     val engineInitError: String? = null,
-    val errorMessage: String? = null
+    val errorMessage: String? = null,
+    val previewWarning: String? = null
 )
 
 class SlicerViewModel(application: Application) : AndroidViewModel(application) {
@@ -161,6 +163,7 @@ class SlicerViewModel(application: Application) : AndroidViewModel(application) 
                 supportToolhead = clampedSupportTool,
                 sliceResult = if (changed) null else state.sliceResult,
                 gcodePreview = if (changed) null else state.gcodePreview,
+                previewWarning = if (changed) null else state.previewWarning,
                 viewportMode = if (changed) ViewportMode.MODEL_3D else state.viewportMode,
                 isLayerPlaybackRunning = if (changed) false else state.isLayerPlaybackRunning,
                 activeLayerMoveIndex = if (changed) Int.MAX_VALUE else state.activeLayerMoveIndex,
@@ -432,7 +435,8 @@ class SlicerViewModel(application: Application) : AndroidViewModel(application) 
                 maxVisibleLayer = 0,
                 activeLayerMoveIndex = Int.MAX_VALUE,
                 isLayerPlaybackRunning = false,
-                errorMessage = null
+                errorMessage = null,
+                previewWarning = null
             )
         }
     }
@@ -640,7 +644,15 @@ class SlicerViewModel(application: Application) : AndroidViewModel(application) 
         val safeFileName = fileName.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "model.stl" }
 
         viewModelScope.launch {
-            _uiState.update { it.copy(isImporting = true, errorMessage = null, sliceResult = null, saveStatusMessage = null) }
+            _uiState.update {
+                it.copy(
+                    isImporting = true,
+                    errorMessage = null,
+                    previewWarning = null,
+                    sliceResult = null,
+                    saveStatusMessage = null
+                )
+            }
             val plateWasEmpty = _uiState.value.parts.isEmpty()
             var candidate3mf: File? = null
             val imported = withContext(Dispatchers.IO) {
@@ -744,6 +756,7 @@ class SlicerViewModel(application: Application) : AndroidViewModel(application) 
                 it.copy(
                     isImporting = true,
                     errorMessage = null,
+                    previewWarning = null,
                     sliceResult = null,
                     saveStatusMessage = null,
                     gcodePreview = null,
@@ -891,7 +904,8 @@ class SlicerViewModel(application: Application) : AndroidViewModel(application) 
                     isLayerPlaybackRunning = false,
                     activeLayerMoveIndex = Int.MAX_VALUE,
                     saveStatusMessage = null,
-                    errorMessage = null
+                    errorMessage = null,
+                    previewWarning = null
                 )
             }
 
@@ -959,12 +973,17 @@ class SlicerViewModel(application: Application) : AndroidViewModel(application) 
             }
 
             result.onSuccess { sliceRes ->
-                _uiState.update { it.copy(sliceStage = "Building 3D layer preview...", sliceProgress = 0.99f) }
+                _uiState.update { it.copy(sliceStage = "Analyzing G-code complexity...", sliceProgress = 0.99f) }
                 val sourceRef = currentSourceModel
                 val usedTools = s.parts.filterNot { it.isNegativePart }.map { it.toolhead }.distinct().sorted().ifEmpty { listOf(0) }
                 val usedColors = colors.filterKeys { it in usedTools }
-                val preview = withContext(Dispatchers.IO) {
-                    val parsed = runCatching { GcodePreviewParser.parse(sliceRes.gcodeFile) }.getOrNull()
+                val (preview, gcodeWarning) = withContext(Dispatchers.IO) {
+                    val gcodeAnalysis = ModelComplexityAnalyzer.analyzeSlicedGcode(sliceRes.gcodeFile, sliceRes.layerCount)
+                    val parsed = if (!gcodeAnalysis.skipHeavy3dPreview) {
+                        runCatching { GcodePreviewParser.parse(sliceRes.gcodeFile) }.getOrNull()
+                    } else {
+                        null
+                    }
                     if (sourceRef != null) {
                         runCatching {
                             slicedModelStore.saveSliceForModel(
@@ -980,7 +999,7 @@ class SlicerViewModel(application: Application) : AndroidViewModel(application) 
                             )
                         }
                     }
-                    parsed
+                    parsed to gcodeAnalysis.warningMessage
                 }
                 val topLayer = preview?.layers?.lastOrNull()?.layerIndex ?: 0
                 _uiState.update {
@@ -990,6 +1009,7 @@ class SlicerViewModel(application: Application) : AndroidViewModel(application) 
                         sliceStage = "Ready to print or save",
                         sliceResult = sliceRes,
                         gcodePreview = preview,
+                        previewWarning = gcodeWarning,
                         slicedLibraryVersion = if (sourceRef != null) it.slicedLibraryVersion + 1 else it.slicedLibraryVersion,
                         viewportMode = if (preview != null && preview.layers.isNotEmpty()) {
                             ViewportMode.SLICED_LAYERS

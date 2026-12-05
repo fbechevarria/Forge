@@ -32,6 +32,7 @@ import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Print
 import androidx.compose.material.icons.filled.Save
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -67,6 +68,7 @@ import com.forge.creator5.slicer.AdhesionMode
 import com.forge.creator5.slicer.BoundingBox
 import com.forge.creator5.slicer.InfillPattern
 import com.forge.creator5.slicer.MeshPart
+import com.forge.creator5.slicer.ModelComplexityAnalyzer
 import com.forge.creator5.slicer.StlUtils
 import com.forge.creator5.slicer.SupportMode
 import com.forge.creator5.slicer.SupportStructure
@@ -134,6 +136,10 @@ fun SlicerScreen(
         // Render using the printer's loaded toolhead colors when connected;
         // fall back to the .3mf color only when offline.
         parseToolColor(printerHex ?: modelHex, idx)
+    }
+
+    val modelWarning = remember(state.parts, state.transform, state.activePrintProfile) {
+        ModelComplexityAnalyzer.analyzeModel(state.parts, state.transform, state.activePrintProfile)
     }
 
     Box(modifier = Modifier.fillMaxSize()) {
@@ -219,6 +225,47 @@ fun SlicerScreen(
                         style = MaterialTheme.typography.bodyMedium,
                         modifier = Modifier.padding(12.dp)
                     )
+                }
+            }
+        }
+
+        val activeWarningText = state.previewWarning ?: modelWarning?.message
+        val activeWarningTitle = if (state.previewWarning != null) {
+            "Large G-code Notice"
+        } else {
+            modelWarning?.title ?: ""
+        }
+        if (activeWarningText != null) {
+            item {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = Color(0xFF332611)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(12.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.Top
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Warning,
+                            contentDescription = null,
+                            tint = Color(0xFFFBBF24),
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = activeWarningTitle,
+                                color = Color(0xFFFBBF24),
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = activeWarningText,
+                                color = Color(0xFFFCD34D),
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                        }
+                    }
                 }
             }
         }

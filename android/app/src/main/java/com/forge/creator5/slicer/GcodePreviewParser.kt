@@ -74,10 +74,8 @@ object GcodePreviewParser {
      * is very large so mobile OpenGL stays crisp and smooth.
      */
     fun parse(gcodeFile: File, maxTotalSegments: Int = 140_000): GcodePreviewData {
-        var wallLinearMoves = 0
-        var wallArcMoves = 0
-        var infillLinearMoves = 0
-        var infillArcMoves = 0
+        var wallMoves = 0
+        var infillMoves = 0
         var travelMoves = 0
         var curType = ""
         var seenExtrusion = false
@@ -100,12 +98,7 @@ object GcodePreviewParser {
                     val code = trimmed.substringBefore(';').trim()
                     if (code.contains('E') && curType != "Custom" && !code.contains("E-")) {
                         seenExtrusion = true
-                        val isArcMove = code.startsWith("G2 ") || code.startsWith("G3 ")
-                        if (isWallOrFeaturePriority(curType)) {
-                            if (isArcMove) wallArcMoves++ else wallLinearMoves++
-                        } else {
-                            if (isArcMove) infillArcMoves++ else infillLinearMoves++
-                        }
+                        if (isWallOrFeaturePriority(curType)) wallMoves++ else infillMoves++
                     } else if (seenExtrusion && curType != "Custom" &&
                         (code.contains('X') || code.contains('Y') || code.contains('Z'))
                     ) {
@@ -114,52 +107,11 @@ object GcodePreviewParser {
                 }
             }
         }
-        val totalArcMoves = wallArcMoves + infillArcMoves
-        val arcStepMm: Double
-        val minArcSteps: Int
-        val maxArcSteps: Int
-        val estSegsPerArc: Int
-        when {
-            totalArcMoves <= 2_000 -> {
-                arcStepMm = 0.45
-                minArcSteps = 2
-                maxArcSteps = 48
-                estSegsPerArc = 1
-            }
-            totalArcMoves <= 25_000 -> {
-                arcStepMm = 1.0
-                minArcSteps = 2
-                maxArcSteps = 16
-                estSegsPerArc = 3
-            }
-            else -> {
-                arcStepMm = 2.0
-                minArcSteps = 1
-                maxArcSteps = 4
-                estSegsPerArc = 2
-            }
-        }
-        val safeMax = maxTotalSegments.coerceAtLeast(1)
-        val estWallSegs = wallLinearMoves + wallArcMoves * estSegsPerArc
-        val estInfillSegs = infillLinearMoves + infillArcMoves * estSegsPerArc
-        val wallStride = if (estWallSegs > safeMax) {
-            ((estWallSegs + safeMax - 1) / safeMax).coerceAtLeast(1)
-        } else {
-            1
-        }
-        val infillBudget = (safeMax - estWallSegs / wallStride).coerceAtLeast(safeMax / 6)
-        val infillStride = if (estInfillSegs > infillBudget) {
-            ((estInfillSegs + infillBudget - 1) / infillBudget).coerceAtLeast(1)
-        } else {
-            1
-        }
-        val maxTravelSegments = maxOf(12_000, safeMax / 4)
-        val travelStride = if (travelMoves > maxTravelSegments) {
-            ((travelMoves + maxTravelSegments - 1) / maxTravelSegments).coerceAtLeast(1)
-        } else {
-            1
-        }
-        val hardCap = if (maxTotalSegments >= 10_000) maxTotalSegments * 2 else Int.MAX_VALUE
+        val wallStride = if (wallMoves > maxTotalSegments) maxOf(1, wallMoves / maxTotalSegments) else 1
+        val infillBudget = (maxTotalSegments - wallMoves / wallStride).coerceAtLeast(maxTotalSegments / 4)
+        val infillStride = if (infillMoves > infillBudget) maxOf(1, infillMoves / infillBudget) else 1
+        val maxTravelSegments = maxOf(20_000, maxTotalSegments / 2)
+        val travelStride = if (travelMoves > maxTravelSegments) maxOf(1, travelMoves / maxTravelSegments) else 1
 
         var relativeExtrusion = false
         var currentTool = 0
@@ -275,11 +227,10 @@ object GcodePreviewParser {
                             }
 
                             val isWall = isWallOrFeaturePriority(currentFeatureType)
-                            val overHardCap = keptSegments >= hardCap
                             val keep = if (isWall) {
                                 (wallCounter++ % wallStride) == 0
                             } else {
-                                !overHardCap && (infillCounter++ % infillStride) == 0
+                                (infillCounter++ % infillStride) == 0
                             }
 
                             if (keep) {
@@ -291,7 +242,7 @@ object GcodePreviewParser {
                                     val cx = curX + iOff
                                     val cy = curY + jOff
                                     val r = hypot((curX - cx).toDouble(), (curY - cy).toDouble())
-                                    if (r > 1e-4 && !overHardCap) {
+                                    if (r > 1e-4) {
                                         val startA = atan2((curY - cy).toDouble(), (curX - cx).toDouble())
                                         val endA = atan2((ny - cy).toDouble(), (nx - cx).toDouble())
                                         var sweep = endA - startA
@@ -301,7 +252,7 @@ object GcodePreviewParser {
                                             if (sweep <= 1e-6) sweep += 2.0 * PI
                                         }
                                         val arcLen = kotlin.math.abs(sweep) * r
-                                        val steps = ceil(arcLen / arcStepMm).toInt().coerceIn(minArcSteps, maxArcSteps)
+                                        val steps = ceil(arcLen / 0.45).toInt().coerceIn(2, 48)
                                         var px = curX
                                         var py = curY
                                         for (s in 1..steps) {
