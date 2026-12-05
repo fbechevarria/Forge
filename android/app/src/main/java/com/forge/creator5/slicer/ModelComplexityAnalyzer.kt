@@ -111,14 +111,15 @@ object ModelComplexityAnalyzer {
 
         val estimatedExpandedSegments = linearCount.toLong() + arcCount.toLong() * 4L
         val mb = fileSizeBytes / (1024.0 * 1024.0)
-        val skipHeavy3dPreview = estimatedExpandedSegments > 320_000L || fileSizeBytes > 12L * 1024L * 1024L
+        // GLES 3.0 instanced VBOs handle millions of segments (~24B/segment); only skip truly extreme prints
+        val skipHeavy3dPreview = estimatedExpandedSegments > 3_000_000L || fileSizeBytes > 60L * 1024L * 1024L
         val warningMessage = when {
             skipHeavy3dPreview -> {
                 val arcPart = if (arcCount >= 1_000) ", ${arcCount / 1000}k arcs" else ""
-                "Heavy G-code (${"%.1f".format(Locale.US, mb)} MB, $layerCount layers$arcPart) — 3D layer preview was skipped to prevent crashes. Your full-quality G-code is ready to Print or Save."
+                "Extreme G-code (${"%.1f".format(Locale.US, mb)} MB, $layerCount layers$arcPart) — 3D layer preview was skipped to prevent crashes. Your full-quality G-code is ready to Print or Save."
             }
-            estimatedExpandedSegments > 180_000L || fileSizeBytes > 6L * 1024L * 1024L || layerCount >= 250 -> {
-                "Large G-code (${"%.1f".format(Locale.US, mb)} MB, $layerCount layers) — 3D layer preview may be slow or unstable on mobile, though your sliced G-code is full quality."
+            estimatedExpandedSegments > 250_000L || fileSizeBytes > 8L * 1024L * 1024L || layerCount >= 250 -> {
+                "Large G-code (${"%.1f".format(Locale.US, mb)} MB, $layerCount layers) — 3D layer preview may be slow on mobile, though your sliced G-code is full quality."
             }
             else -> null
         }

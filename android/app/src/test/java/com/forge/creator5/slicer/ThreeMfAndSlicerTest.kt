@@ -1453,17 +1453,28 @@ class ThreeMfAndSlicerTest {
             assertFalse(smallRes.skipHeavy3dPreview)
             assertNull(smallRes.warningMessage)
 
-            val heavyArcGcode = File(dir, "heavy_arcs.gcode")
-            heavyArcGcode.bufferedWriter().use { out ->
+            val largeArcGcode = File(dir, "large_arcs.gcode")
+            largeArcGcode.bufferedWriter().use { out ->
                 out.write("M83\n")
                 repeat(85_000) {
                     out.write("G2 X120 Y120 I5 J5 E0.2\n")
                 }
             }
-            val heavyRes = ModelComplexityAnalyzer.analyzeSlicedGcode(heavyArcGcode, layerCount = 300)
-            assertTrue(heavyRes.skipHeavy3dPreview)
-            assertTrue(heavyRes.arcMoveCount == 85_000)
-            assertTrue(heavyRes.warningMessage?.contains("3D layer preview was skipped") == true)
+            val largeRes = ModelComplexityAnalyzer.analyzeSlicedGcode(largeArcGcode, layerCount = 300)
+            assertFalse(largeRes.skipHeavy3dPreview)
+            assertEquals(85_000, largeRes.arcMoveCount)
+            assertTrue(largeRes.warningMessage?.contains("Large G-code") == true)
+
+            val extremeArcGcode = File(dir, "extreme_arcs.gcode")
+            extremeArcGcode.bufferedWriter().use { out ->
+                out.write("M83\n")
+                repeat(760_000) {
+                    out.write("G2 X120 Y120 I5 J5 E0.2\n")
+                }
+            }
+            val extremeRes = ModelComplexityAnalyzer.analyzeSlicedGcode(extremeArcGcode, layerCount = 500)
+            assertTrue(extremeRes.skipHeavy3dPreview)
+            assertTrue(extremeRes.warningMessage?.contains("3D layer preview was skipped") == true)
         } finally {
             dir.deleteRecursively()
         }
