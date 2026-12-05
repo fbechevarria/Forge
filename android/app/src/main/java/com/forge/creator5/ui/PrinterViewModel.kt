@@ -227,7 +227,16 @@ class PrinterViewModel(application: Application) : AndroidViewModel(application)
     fun setCameraLight(on: Boolean) {
         val creds = currentCreds() ?: return
         viewModelScope.launch {
-            client.setLight(creds, on)
+            client.setLight(creds, on).onSuccess {
+                _uiState.update { state ->
+                    state.copy(
+                        detail = state.detail?.copy(lightStatus = if (on) "open" else "close"),
+                        errorMessage = null
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update { it.copy(errorMessage = err.message) }
+            }
         }
     }
 

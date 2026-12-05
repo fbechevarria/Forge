@@ -1394,5 +1394,36 @@ class ThreeMfAndSlicerTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun gcodePreviewParser_capsHighArcCountFilesWithinMemoryBudget() {
+        val tempFile = Files.createTempFile("forge_high_arc_", ".gcode").toFile()
+        try {
+            tempFile.bufferedWriter().use { out ->
+                out.write("M83\nT0\n")
+                for (layer in 0 until 100) {
+                    val z = 0.2f + layer * 0.2f
+                    out.write(";LAYER_CHANGE\n;Z:${"%.2f".format(java.util.Locale.US, z)}\n")
+                    out.write(";TYPE:External perimeter\n")
+                    out.write("G0 X120 Y120 Z${"%.2f".format(java.util.Locale.US, z)}\n")
+                    for (a in 0 until 300) {
+                        if (a % 2 == 0) {
+                            out.write("G2 X130 Y130 I10 J0 E0.5\n")
+                        } else {
+                            out.write("G3 X120 Y120 I0 J-10 E0.5\n")
+                        }
+                    }
+                }
+            }
+            val preview = GcodePreviewParser.parse(tempFile)
+            assertEquals(100, preview.layers.size)
+            assertTrue(
+                "totalSegments=${preview.totalSegments} must be capped cleanly for GPU",
+                preview.totalSegments in 10_000..160_000
+            )
+        } finally {
+            tempFile.delete()
+        }
+    }
 }
 

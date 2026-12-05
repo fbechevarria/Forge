@@ -197,7 +197,8 @@ fun PrinterDashboardScreen(
                     item {
                         LiveCameraCard(
                             streamUrl = detail.cameraStreamUrl,
-                            onCameraActiveChanged = onCameraLightChange
+                            isLightOn = detail.lightStatus.equals("open", ignoreCase = true),
+                            onToggleLight = onCameraLightChange
                         )
                     }
                 }

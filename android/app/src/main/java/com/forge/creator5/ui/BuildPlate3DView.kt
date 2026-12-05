@@ -310,14 +310,49 @@ private class BuildPlateRenderer : GLSurfaceView.Renderer {
         if (gcodePreview !== gcodeRef) {
             gcodeRef = gcodePreview
             activeLayerCache = null
-            gpuLayers = gcodePreview?.layers?.map { layer ->
-                val map = layer.segmentsByTool.mapValues { (_, arr) ->
-                    buildBeadMesh(arr, layer.layerHeight)
-                }
-                val travelVerts = layer.travelSegments.size / 3
-                val travelBuf = if (travelVerts > 0) toFloatBuffer(layer.travelSegments) else null
-                GpuLayer(layer.layerIndex, layer.zHeight, map, travelBuf, travelVerts)
-            }.orEmpty()
+            gpuLayers = emptyList()
+            if (gcodePreview != null) {
+                gpuLayers = buildGpuLayersSafely(gcodePreview, MAX_GPU_BEAD_SEGMENTS)
+            }
+        }
+    }
+
+    private fun buildGpuLayersSafely(
+        preview: GcodePreviewData,
+        maxBeadSegments: Int
+    ): List<GpuLayer> {
+        return try {
+            buildGpuLayers(preview, maxBeadSegments)
+        } catch (oom: OutOfMemoryError) {
+            Log.w("Forge3D", "OOM building GPU bead layers at $maxBeadSegments segs, retrying at 1/3 detail", oom)
+            System.gc()
+            try {
+                buildGpuLayers(preview, (maxBeadSegments / 3).coerceAtLeast(25_000))
+            } catch (t: Throwable) {
+                Log.w("Forge3D", "Fallback GPU bead build failed", t)
+                emptyList()
+            }
+        } catch (t: Throwable) {
+            Log.w("Forge3D", "Failed building GPU bead layers", t)
+            emptyList()
+        }
+    }
+
+    private fun buildGpuLayers(
+        preview: GcodePreviewData,
+        maxBeadSegments: Int
+    ): List<GpuLayer> {
+        val totalSegs = preview.layers.sumOf { layer ->
+            layer.segmentsByTool.values.sumOf { it.size / 6 }
+        }
+        val stride = StlUtils.computePreviewStride(totalSegs, maxBeadSegments)
+        return preview.layers.map { layer ->
+            val map = layer.segmentsByTool.mapValues { (_, arr) ->
+                buildBeadMesh(arr, layer.layerHeight, stride)
+            }
+            val travelVerts = layer.travelSegments.size / 3
+            val travelBuf = if (travelVerts > 0) toFloatBuffer(layer.travelSegments) else null
+            GpuLayer(layer.layerIndex, layer.zHeight, map, travelBuf, travelVerts)
         }
     }
 
@@ -376,7 +411,12 @@ private class BuildPlateRenderer : GLSurfaceView.Renderer {
             val topVisible = maxVisibleLayer.coerceIn(0, gpuLayers.last().layerIndex)
             val sourceLayer = gcodeRef?.layers?.getOrNull(topVisible)
             if (sourceLayer != null && activeLayerCache?.layerIndex != topVisible) {
-                activeLayerCache = buildActiveLayerCache(sourceLayer)
+                activeLayerCache = try {
+                    buildActiveLayerCache(sourceLayer)
+                } catch (t: Throwable) {
+                    Log.w("Forge3D", "Skipping active-layer playback cache on low memory", t)
+                    null
+                }
             }
             val activeCache = activeLayerCache?.takeIf { it.layerIndex == topVisible }
 
@@ -614,12 +654,22 @@ private class BuildPlateRenderer : GLSurfaceView.Renderer {
             }
         }
         val h = layer.layerHeight.coerceIn(0.08f, 0.35f)
-        val toolArrays = toolCounts.mapValues { (_, cnt) -> FloatArray(cnt * 108) }
-        val toolOut = toolCounts.keys.associateWith { 0 }.toMutableMap()
+        val toolBuffers = toolCounts.mapValues { (_, cnt) ->
+            ByteBuffer.allocateDirect(cnt * 108 * 4)
+                .order(ByteOrder.nativeOrder())
+                .asFloatBuffer()
+        }
+        val toolVertCount = toolCounts.keys.associateWith { 0 }.toMutableMap()
         val toolPrefix = toolCounts.keys.associateWith { IntArray(moveCount + 1) }
 
-        val travelArray = FloatArray(travelCount * 6)
-        var travelOut = 0
+        val travelBuffer = if (travelCount > 0) {
+            ByteBuffer.allocateDirect(travelCount * 6 * 4)
+                .order(ByteOrder.nativeOrder())
+                .asFloatBuffer()
+        } else {
+            null
+        }
+        var travelVertCount = 0
         val travelPrefix = IntArray(moveCount + 1)
 
         for (m in 0 until moveCount) {
@@ -632,80 +682,81 @@ private class BuildPlateRenderer : GLSurfaceView.Renderer {
             val y2 = layer.orderedMoves[base + 4]
             val z2 = layer.orderedMoves[base + 5]
             if (meta >= 0) {
-                val arr = toolArrays[meta]
-                if (arr != null) {
-                    val prev = toolOut[meta] ?: 0
-                    toolOut[meta] = emitBeadSegment(arr, prev, x1, y1, z1, x2, y2, z2, h)
+                val buf = toolBuffers[meta]
+                if (buf != null) {
+                    val added = emitBeadSegment(buf, x1, y1, z1, x2, y2, z2, h)
+                    toolVertCount[meta] = (toolVertCount[meta] ?: 0) + added
                 }
-            } else {
-                travelArray[travelOut++] = x1; travelArray[travelOut++] = y1; travelArray[travelOut++] = z1
-                travelArray[travelOut++] = x2; travelArray[travelOut++] = y2; travelArray[travelOut++] = z2
+            } else if (travelBuffer != null) {
+                travelBuffer.put(x1); travelBuffer.put(y1); travelBuffer.put(z1)
+                travelBuffer.put(x2); travelBuffer.put(y2); travelBuffer.put(z2)
+                travelVertCount += 2
             }
             for ((tool, prefArr) in toolPrefix) {
-                prefArr[m + 1] = (toolOut[tool] ?: 0) / 6
+                prefArr[m + 1] = toolVertCount[tool] ?: 0
             }
-            travelPrefix[m + 1] = travelOut / 3
+            travelPrefix[m + 1] = travelVertCount
         }
 
         val byTool = buildMap {
-            for ((tool, arr) in toolArrays) {
-                val out = toolOut[tool] ?: 0
-                if (out > 0) {
-                    val buf = ByteBuffer.allocateDirect(out * 4)
-                        .order(ByteOrder.nativeOrder())
-                        .asFloatBuffer()
-                        .apply { put(arr, 0, out); position(0) }
-                    put(tool, GpuBeadMesh(buf, out / 6))
+            for ((tool, buf) in toolBuffers) {
+                val vCount = toolVertCount[tool] ?: 0
+                if (vCount > 0) {
+                    buf.limit(buf.position())
+                    buf.position(0)
+                    put(tool, GpuBeadMesh(buf, vCount))
                 }
             }
         }
-        val travelBuf = if (travelOut > 0) toFloatBuffer(travelArray.copyOf(travelOut)) else null
+        if (travelBuffer != null && travelVertCount > 0) {
+            travelBuffer.limit(travelBuffer.position())
+            travelBuffer.position(0)
+        }
         return ActiveLayerPlaybackCache(
             layerIndex = layer.layerIndex,
             moveCount = moveCount,
             byTool = byTool,
             toolVertPrefix = toolPrefix,
-            travelBuffer = travelBuf,
+            travelBuffer = if (travelVertCount > 0) travelBuffer else null,
             travelVertPrefix = travelPrefix
         )
     }
 
     /**
-     * Expands 2D-per-layer line segments `[x1, y1, z1, x2, y2, z2, ...]` into a chamfered
-     * 3D extruded filament bead (`GL_TRIANGLES`) with interleaved position+normal attributes.
+     * Expands 2D-per-layer line segments `[x1, y1, z1, x2, y2, z2, ...]` directly into a
+     * direct `FloatBuffer` chamfered 3D extruded filament bead (`GL_TRIANGLES`), with optional decimation [stride].
      */
-    private fun buildBeadMesh(segments: FloatArray, layerHeight: Float): GpuBeadMesh {
+    private fun buildBeadMesh(segments: FloatArray, layerHeight: Float, stride: Int = 1): GpuBeadMesh {
         val segCount = segments.size / 6
         if (segCount <= 0) {
             return GpuBeadMesh(toFloatBuffer(FloatArray(0)), 0)
         }
+        val safeStride = stride.coerceAtLeast(1)
+        val keptSegs = (segCount + safeStride - 1) / safeStride
         val h = layerHeight.coerceIn(0.08f, 0.35f)
-        val verts = FloatArray(segCount * 108)
-        var out = 0
-        for (i in 0 until segCount) {
+        val buffer = ByteBuffer.allocateDirect(keptSegs * 108 * 4)
+            .order(ByteOrder.nativeOrder())
+            .asFloatBuffer()
+        var vertCount = 0
+        var i = 0
+        while (i < segCount) {
             val base = i * 6
-            out = emitBeadSegment(
-                verts = verts,
-                startOut = out,
+            vertCount += emitBeadSegment(
+                buf = buffer,
                 x1 = segments[base], y1 = segments[base + 1], z1 = segments[base + 2],
                 x2 = segments[base + 3], y2 = segments[base + 4], z2 = segments[base + 5],
                 h = h
             )
+            i += safeStride
         }
 
-        val buffer = ByteBuffer.allocateDirect(out * 4)
-            .order(ByteOrder.nativeOrder())
-            .asFloatBuffer()
-            .apply {
-                put(verts, 0, out)
-                position(0)
-            }
-        return GpuBeadMesh(buffer = buffer, vertexCount = out / 6)
+        buffer.limit(buffer.position())
+        buffer.position(0)
+        return GpuBeadMesh(buffer = buffer, vertexCount = vertCount)
     }
 
     private fun emitBeadSegment(
-        verts: FloatArray,
-        startOut: Int,
+        buf: FloatBuffer,
         x1: Float, y1: Float, z1: Float,
         x2: Float, y2: Float, z2: Float,
         h: Float,
@@ -715,12 +766,11 @@ private class BuildPlateRenderer : GLSurfaceView.Renderer {
         val dx = x2 - x1
         val dy = y2 - y1
         val len = sqrt(dx * dx + dy * dy)
-        if (len < 1e-4f) return startOut
+        if (len < 1e-4f) return 0
 
-        var out = startOut
         fun emitVert(x: Float, y: Float, z: Float, nx: Float, ny: Float, nz: Float) {
-            verts[out++] = x; verts[out++] = y; verts[out++] = z
-            verts[out++] = nx; verts[out++] = ny; verts[out++] = nz
+            buf.put(x); buf.put(y); buf.put(z)
+            buf.put(nx); buf.put(ny); buf.put(nz)
         }
 
         fun emitQuad(
@@ -760,7 +810,7 @@ private class BuildPlateRenderer : GLSurfaceView.Renderer {
         val lnx = px * 0.89f; val lny = py * 0.89f
         emitQuad(bl1x, bl1y, zBot1, tl1x, tl1y, zTop1, tl2x, tl2y, zTop2, bl2x, bl2y, zBot2, lnx, lny, 0.45f)
         emitQuad(tr1x, tr1y, zTop1, br1x, br1y, zBot1, br2x, br2y, zBot2, tr2x, tr2y, zTop2, -lnx, -lny, 0.45f)
-        return out
+        return 18
     }
 
     private fun buildNozzleGeometry() {
@@ -1081,6 +1131,8 @@ private class BuildPlateRenderer : GLSurfaceView.Renderer {
     }
 
     companion object {
+        private const val MAX_GPU_BEAD_SEGMENTS = 140_000
+
         private fun defaultToolColors() = listOf(
             floatArrayOf(0.95f, 0.95f, 0.95f, 1f),
             floatArrayOf(0.22f, 0.74f, 0.97f, 1f),

@@ -2,11 +2,13 @@ package com.forge.creator5.ui
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
@@ -17,8 +19,11 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Lightbulb
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.filled.VideocamOff
+import androidx.compose.material.icons.outlined.Lightbulb
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -27,7 +32,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -53,21 +57,13 @@ import java.util.concurrent.TimeUnit
 @Composable
 fun LiveCameraCard(
     streamUrl: String,
-    onCameraActiveChanged: (Boolean) -> Unit = {},
+    isLightOn: Boolean,
+    onToggleLight: (Boolean) -> Unit,
     modifier: Modifier = Modifier
 ) {
     var streaming by remember { mutableStateOf(false) }
     var currentFrame by remember { mutableStateOf<Bitmap?>(null) }
     var errorText by remember { mutableStateOf<String?>(null) }
-
-    // Turn chamber light OFF automatically if user navigates away while camera is open
-    DisposableEffect(Unit) {
-        onDispose {
-            if (streaming) {
-                onCameraActiveChanged(false)
-            }
-        }
-    }
 
     LaunchedEffect(streaming, streamUrl) {
         if (!streaming || streamUrl.isBlank()) {
@@ -147,18 +143,42 @@ fun LiveCameraCard(
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.SemiBold
                 )
-                OutlinedButton(onClick = {
-                    val next = !streaming
-                    streaming = next
-                    onCameraActiveChanged(next)
-                }) {
-                    Icon(
-                        if (streaming) Icons.Default.VideocamOff else Icons.Default.Videocam,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(Modifier.width(6.dp))
-                    Text(if (streaming) "Stop" else "View")
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    val lightTint = if (isLightOn) Color(0xFFFBBF24) else MaterialTheme.colorScheme.onSurfaceVariant
+                    OutlinedButton(
+                        onClick = { onToggleLight(!isLightOn) },
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = if (isLightOn) Color(0xFF3B2F14) else Color.Transparent,
+                            contentColor = lightTint
+                        ),
+                        border = if (isLightOn) {
+                            BorderStroke(1.dp, Color(0xFFFBBF24).copy(alpha = 0.65f))
+                        } else {
+                            ButtonDefaults.outlinedButtonBorder(enabled = true)
+                        }
+                    ) {
+                        Icon(
+                            imageVector = if (isLightOn) Icons.Default.Lightbulb else Icons.Outlined.Lightbulb,
+                            contentDescription = if (isLightOn) "Turn light off" else "Turn light on",
+                            tint = lightTint,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                    OutlinedButton(onClick = {
+                        streaming = !streaming
+                    }) {
+                        Icon(
+                            if (streaming) Icons.Default.VideocamOff else Icons.Default.Videocam,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(if (streaming) "Stop" else "View")
+                    }
                 }
             }
 
