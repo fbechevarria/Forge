@@ -252,6 +252,14 @@ private class BuildPlateRenderer : GLSurfaceView.Renderer {
     private var litProgram = 0
     private var flatProgram = 0
     private var instancedBeadProgram = 0
+    private var flatMvpLoc = -1
+    private var flatColorLoc = -1
+    private var litMvpLoc = -1
+    private var litRotLoc = -1
+    private var litColorLoc = -1
+    private var beadMvpLoc = -1
+    private var beadLayerHeightLoc = -1
+    private var beadColorLoc = -1
 
     private var stagingByteBuf: ByteBuffer? = null
     private var stagingFloatBuf: FloatBuffer? = null
@@ -390,8 +398,18 @@ private class BuildPlateRenderer : GLSurfaceView.Renderer {
         activeLayerCache = null
 
         flatProgram = compileProgram(FLAT_VS, FLAT_FS)
+        flatMvpLoc = GLES30.glGetUniformLocation(flatProgram, "uMvp")
+        flatColorLoc = GLES30.glGetUniformLocation(flatProgram, "uColor")
+
         litProgram = compileProgram(LIT_VS, LIT_FS)
+        litMvpLoc = GLES30.glGetUniformLocation(litProgram, "uMvp")
+        litRotLoc = GLES30.glGetUniformLocation(litProgram, "uRot")
+        litColorLoc = GLES30.glGetUniformLocation(litProgram, "uColor")
+
         instancedBeadProgram = compileProgram(INSTANCED_BEAD_VS, LIT_FS)
+        beadMvpLoc = GLES30.glGetUniformLocation(instancedBeadProgram, "uMvp")
+        beadLayerHeightLoc = GLES30.glGetUniformLocation(instancedBeadProgram, "uLayerHeight")
+        beadColorLoc = GLES30.glGetUniformLocation(instancedBeadProgram, "uColor")
 
         buildUnitBeadGeometry()
         buildGridGeometry()
@@ -622,11 +640,8 @@ private class BuildPlateRenderer : GLSurfaceView.Renderer {
     private fun drawLinesVbo(vboId: Int, vertexCount: Int, color: FloatArray) {
         if (vboId == 0 || vertexCount <= 0 || flatProgram == 0) return
         GLES30.glUseProgram(flatProgram)
-        val mvpHandle = GLES30.glGetUniformLocation(flatProgram, "uMvp")
-        val colHandle = GLES30.glGetUniformLocation(flatProgram, "uColor")
-
-        GLES30.glUniformMatrix4fv(mvpHandle, 1, false, mvpMatrix, 0)
-        GLES30.glUniform4fv(colHandle, 1, color, 0)
+        GLES30.glUniformMatrix4fv(flatMvpLoc, 1, false, mvpMatrix, 0)
+        GLES30.glUniform4fv(flatColorLoc, 1, color, 0)
 
         GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, vboId)
         GLES30.glEnableVertexAttribArray(0)
@@ -644,13 +659,9 @@ private class BuildPlateRenderer : GLSurfaceView.Renderer {
     ) {
         if (mesh.vboId == 0 || mesh.vertexCount <= 0 || litProgram == 0) return
         GLES30.glUseProgram(litProgram)
-        val mvpHandle = GLES30.glGetUniformLocation(litProgram, "uMvp")
-        val rotHandle = GLES30.glGetUniformLocation(litProgram, "uRot")
-        val colHandle = GLES30.glGetUniformLocation(litProgram, "uColor")
-
-        GLES30.glUniformMatrix4fv(mvpHandle, 1, false, mvp, 0)
-        GLES30.glUniformMatrix4fv(rotHandle, 1, false, rot, 0)
-        GLES30.glUniform4fv(colHandle, 1, color, 0)
+        GLES30.glUniformMatrix4fv(litMvpLoc, 1, false, mvp, 0)
+        GLES30.glUniformMatrix4fv(litRotLoc, 1, false, rot, 0)
+        GLES30.glUniform4fv(litColorLoc, 1, color, 0)
 
         val strideBytes = 6 * 4
         GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, mesh.vboId)
@@ -676,13 +687,9 @@ private class BuildPlateRenderer : GLSurfaceView.Renderer {
         if (unitBeadVboId == 0 || beadVbo.vboId == 0 || count <= 0 || instancedBeadProgram == 0) return
 
         GLES30.glUseProgram(instancedBeadProgram)
-        val mvpHandle = GLES30.glGetUniformLocation(instancedBeadProgram, "uMvp")
-        val lhHandle = GLES30.glGetUniformLocation(instancedBeadProgram, "uLayerHeight")
-        val colHandle = GLES30.glGetUniformLocation(instancedBeadProgram, "uColor")
-
-        GLES30.glUniformMatrix4fv(mvpHandle, 1, false, mvpMatrix, 0)
-        GLES30.glUniform1f(lhHandle, layerHeight.coerceIn(0.08f, 0.35f))
-        GLES30.glUniform4fv(colHandle, 1, color, 0)
+        GLES30.glUniformMatrix4fv(beadMvpLoc, 1, false, mvpMatrix, 0)
+        GLES30.glUniform1f(beadLayerHeightLoc, layerHeight.coerceIn(0.08f, 0.35f))
+        GLES30.glUniform4fv(beadColorLoc, 1, color, 0)
 
         val unitStride = 6 * 4
         GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, unitBeadVboId)

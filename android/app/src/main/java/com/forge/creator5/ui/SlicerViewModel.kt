@@ -21,6 +21,7 @@ import com.forge.creator5.slicer.ModelComplexityAnalyzer
 import com.forge.creator5.slicer.PartTransform
 import com.forge.creator5.slicer.PlateArranger
 import com.forge.creator5.slicer.PrintProfile
+import com.forge.creator5.slicer.SavedSliceMatch
 import com.forge.creator5.slicer.SliceConfig
 import com.forge.creator5.slicer.SliceResult
 import com.forge.creator5.slicer.SlicedModelStore
@@ -750,7 +751,11 @@ class SlicerViewModel(application: Application) : AndroidViewModel(application) 
      * Imports a downloaded .stl, .3mf, or .zip (containing .stl/.3mf files) from the built-in
      * MakerWorld / Printables browser straight onto the Creator 5 build plate.
      */
-    fun importDownloadedFile(file: File, replaceExisting: Boolean = true) {
+    fun importDownloadedFile(
+        file: File,
+        replaceExisting: Boolean = true,
+        pairedSlice: SavedSliceMatch? = null
+    ) {
         viewModelScope.launch {
             _uiState.update {
                 it.copy(
@@ -826,11 +831,47 @@ class SlicerViewModel(application: Application) : AndroidViewModel(application) 
                     }
                     manualToolheadEdits = false
                     val mappedParts = remapPartsWithConnectedPrinter(newParts)
+                    val validPaired = pairedSlice?.takeIf { replaceExisting && it.gcodeFile.exists() }
+                    val (loadedResult, loadedPreview, loadedWarning) = if (validPaired != null) {
+                        withContext(Dispatchers.IO) {
+                            val analysis = ModelComplexityAnalyzer.analyzeSlicedGcode(
+                                validPaired.gcodeFile,
+                                validPaired.record.layerCount
+                            )
+                            val parsed = if (!analysis.skipHeavy3dPreview) {
+                                runCatching { GcodePreviewParser.parse(validPaired.gcodeFile) }.getOrNull()
+                            } else {
+                                null
+                            }
+                            val res = SliceResult(
+                                gcodeFile = validPaired.gcodeFile,
+                                estimatedTimeSeconds = validPaired.record.estimatedTimeSeconds,
+                                filamentUsedMeters = validPaired.record.filamentUsedMeters,
+                                layerCount = validPaired.record.layerCount
+                            )
+                            Triple(res, parsed, analysis.warningMessage)
+                        }
+                    } else {
+                        Triple(null, null, null)
+                    }
+                    val topLayer = loadedPreview?.layers?.lastOrNull()?.layerIndex ?: 0
                     _uiState.update { state ->
                         state.copy(
                             isImporting = false,
                             parts = if (replaceExisting) mappedParts else state.parts + mappedParts,
-                            selectedGroupId = mappedParts.firstOrNull()?.groupId ?: state.selectedGroupId
+                            selectedGroupId = mappedParts.firstOrNull()?.groupId ?: state.selectedGroupId,
+                            sliceResult = loadedResult,
+                            gcodePreview = loadedPreview,
+                            previewWarning = loadedWarning,
+                            sliceStage = if (loadedResult != null) "Loaded saved slice" else state.sliceStage,
+                            viewportMode = if (loadedPreview != null && loadedPreview.layers.isNotEmpty()) {
+                                ViewportMode.SLICED_LAYERS
+                            } else {
+                                ViewportMode.MODEL_3D
+                            },
+                            maxVisibleLayer = topLayer,
+                            activeLayerMoveIndex = Int.MAX_VALUE,
+                            isLayerPlaybackRunning = false
                         )
                     }
                 }
@@ -978,7 +1019,8 @@ class SlicerViewModel(application: Application) : AndroidViewModel(application) 
                 val usedTools = s.parts.filterNot { it.isNegativePart }.map { it.toolhead }.distinct().sorted().ifEmpty { listOf(0) }
                 val usedColors = colors.filterKeys { it in usedTools }
                 val (preview, gcodeWarning) = withContext(Dispatchers.IO) {
-                    val gcodeAnalysis = ModelComplexityAnalyzer.analyzeSlicedGcode(sliceRes.gcodeFile, sliceRes.layerCount)
+                    val gcodeAnalysis = sliceRes.gcodeAnalysis
+                        ?: ModelComplexityAnalyzer.analyzeSlicedGcode(sliceRes.gcodeFile, sliceRes.layerCount)
                     val parsed = if (!gcodeAnalysis.skipHeavy3dPreview) {
                         runCatching { GcodePreviewParser.parse(sliceRes.gcodeFile) }.getOrNull()
                     } else {

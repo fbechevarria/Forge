@@ -190,7 +190,8 @@ data class SliceResult(
     val estimatedTimeSeconds: Int,
     val filamentUsedMeters: Double,
     val layerCount: Int,
-    val filamentUsedMetersByTool: List<Double> = emptyList()
+    val filamentUsedMetersByTool: List<Double> = emptyList(),
+    val gcodeAnalysis: SlicedGcodeAnalysis? = null
 )
 
 /**

@@ -89,6 +89,7 @@ data class PrusaSliceProfile(
                 .setExtraOption("filament_retract_lift", machineProfile.retractLiftMm.toString())
                 .setExtraOption("filament_retract_length_toolchange", machineProfile.retractLengthToolchangeMm.toString())
                 .setExtraOption("filament_wipe", "1")
+                .setExtraOption("filament_minimal_purge_on_wipe_tower", "3.0")
                 .setExtraOption("min_fan_speed", th.fanSpeed.toString())
                 .setExtraOption("max_fan_speed", th.fanSpeed.toString())
                 .setExtraOption("bridge_fan_speed", "100")
@@ -295,6 +296,10 @@ class ForgeSlicerRunner(private val context: Context) {
                 "top_infill_extrusion_width" to "0.42",
                 "first_layer_extrusion_width" to "0.50",
                 "only_retract_when_crossing_perimeters" to "1",
+                "threads" to Runtime.getRuntime().availableProcessors().coerceIn(2, 6).toString(),
+                "resolution" to "0.02",
+                "gcode_resolution" to "0.02",
+                "slice_closing_radius" to "0.049",
                 "arc_fitting" to "emit_center",
                 "ooze_prevention" to if (toolCount > 1 && usedToolheads.size > 1) "1" else "0",
                 "standby_temperature_delta" to "-80",
@@ -306,9 +311,9 @@ class ForgeSlicerRunner(private val context: Context) {
                 "wipe_tower_width" to m.wipeTowerWidthMm.toInt().toString(),
                 "wipe_tower_brim_width" to m.wipeTowerBrimWidthMm.toInt().toString(),
                 "wipe_tower_no_sparse_layers" to "1",
-                "wipe_tower_cone_angle" to "25",
+                "wipe_tower_cone_angle" to "0",
                 "wipe_tower_bridging" to "10",
-                "wipe_tower_extra_spacing" to "120%",
+                "wipe_tower_extra_spacing" to "160%",
                 "wipe_tower_extra_flow" to "100%"
             )
 
@@ -770,53 +775,82 @@ class ForgeSlicerRunner(private val context: Context) {
                 .replace("\"", "&quot;")
                 .replace("'", "&apos;")
 
-        fun countLayersInGcode(gcodeFile: File): Int {
-            var count = 0
-            var sawCommandSinceLastMarker = true
-            gcodeFile.bufferedReader(Charsets.UTF_8, 64 * 1024).useLines { lines ->
-                for (line in lines) {
-                    val trimmed = line.trim()
-                    if (trimmed.isEmpty()) continue
-                    if (trimmed.startsWith(";LAYER_CHANGE") || trimmed.startsWith(";LAYER:")) {
-                        if (sawCommandSinceLastMarker) {
-                            count++
-                            sawCommandSinceLastMarker = false
-                        }
-                    } else if (!trimmed.startsWith(";")) {
-                        sawCommandSinceLastMarker = true
-                    }
-                }
-            }
-            return count
-        }
+        private data class PrePostMetrics(
+            val layerCount: Int,
+            val maxZ: Double,
+            val toolChangeCount: Int,
+            val linearMoveCount: Int,
+            val arcMoveCount: Int
+        )
 
-        private fun scanGcodeMetrics(gcodeFile: File): Pair<Double, Int> {
+        private fun scanPrePostProcessMetrics(gcodeFile: File): PrePostMetrics {
+            var layerCount = 0
+            var sawCommandSinceLastMarker = true
             var maxZ = 0.0
             var lastTool: Int? = null
             var toolChangeCount = 0
+            var linearCount = 0
+            var arcCount = 0
+            var curType = ""
+
             gcodeFile.bufferedReader(Charsets.UTF_8, 64 * 1024).useLines { lines ->
                 for (rawLine in lines) {
                     val trimmed = rawLine.trim()
-                    if (trimmed.startsWith(";Z:")) {
-                        val z = trimmed.removePrefix(";Z:").trim().toDoubleOrNull()
-                        if (z != null && z > maxZ) {
-                            maxZ = z
-                        }
-                    } else {
-                        val match = TOOL_CMD_RE.matchEntire(trimmed)
-                        if (match != null) {
-                            val tool = match.groupValues[1].toIntOrNull()
-                            if (tool != null) {
-                                if (lastTool != null && tool != lastTool) {
-                                    toolChangeCount++
+                    if (trimmed.isEmpty()) continue
+                    if (trimmed.startsWith(";")) {
+                        when {
+                            trimmed.startsWith(";LAYER_CHANGE") || trimmed.startsWith(";LAYER:") -> {
+                                if (sawCommandSinceLastMarker) {
+                                    layerCount++
+                                    sawCommandSinceLastMarker = false
                                 }
-                                lastTool = tool
                             }
+                            trimmed.startsWith(";Z:") -> {
+                                val z = trimmed.removePrefix(";Z:").trim().toDoubleOrNull()
+                                if (z != null && z > maxZ) maxZ = z
+                            }
+                            trimmed.startsWith(";TYPE:") -> {
+                                curType = trimmed.substringAfter(";TYPE:").trim()
+                            }
+                        }
+                        continue
+                    }
+
+                    sawCommandSinceLastMarker = true
+                    val code = trimmed.substringBefore(';')
+                    if (curType != "Custom") {
+                        val isLinear = code.startsWith("G1 ")
+                        val isArc = code.startsWith("G2 ") || code.startsWith("G3 ")
+                        if ((isLinear || isArc) && code.contains('E') && !code.contains("E-")) {
+                            if (isArc) arcCount++ else linearCount++
+                        }
+                    }
+                    val match = TOOL_CMD_RE.matchEntire(code.trim())
+                    if (match != null) {
+                        val tool = match.groupValues[1].toIntOrNull()
+                        if (tool != null) {
+                            if (lastTool != null && tool != lastTool) {
+                                toolChangeCount++
+                            }
+                            lastTool = tool
                         }
                     }
                 }
             }
-            return maxZ to toolChangeCount
+            return PrePostMetrics(
+                layerCount = layerCount,
+                maxZ = maxZ,
+                toolChangeCount = toolChangeCount,
+                linearMoveCount = linearCount,
+                arcMoveCount = arcCount
+            )
+        }
+
+        fun countLayersInGcode(gcodeFile: File): Int = scanPrePostProcessMetrics(gcodeFile).layerCount
+
+        private fun scanGcodeMetrics(gcodeFile: File): Pair<Double, Int> {
+            val m = scanPrePostProcessMetrics(gcodeFile)
+            return m.maxZ to m.toolChangeCount
         }
 
         /**
@@ -824,7 +858,12 @@ class ForgeSlicerRunner(private val context: Context) {
          * `; HEADER_BLOCK_START`, `; EXECUTABLE_BLOCK_START`, and `; CONFIG_BLOCK_START`
          * metadata when [MachineProfile.postProcessMode] is [GcodePostProcessMode.FLASHFORGE_ORCA].
          */
-        fun postProcessGcode(gcodeFile: File, config: SliceConfig, stats: SliceResult) {
+        fun postProcessGcode(
+            gcodeFile: File,
+            config: SliceConfig,
+            stats: SliceResult,
+            preScannedMetrics: Pair<Double, Int>? = null
+        ) {
             val m = config.machineProfile
             if (m.postProcessMode == GcodePostProcessMode.PRUSA_STANDARD) return
 
@@ -863,7 +902,7 @@ class ForgeSlicerRunner(private val context: Context) {
             val totalGrams = gramsByTool.sum()
             val totalMeters = if (stats.filamentUsedMeters > 0.0) stats.filamentUsedMeters else metersByTool.sum()
 
-            val (scannedMaxZ, toolChangeCount) = scanGcodeMetrics(gcodeFile)
+            val (scannedMaxZ, toolChangeCount) = preScannedMetrics ?: scanGcodeMetrics(gcodeFile)
             val maxZ = if (scannedMaxZ > 0.0) scannedMaxZ else stats.layerCount * p.layerHeight
 
             val rawUsed1Based = (0 until toolCount)
@@ -1145,7 +1184,8 @@ class ForgeSlicerRunner(private val context: Context) {
                 }
 
                 onProgress(SliceProgress("Formatting G-code...", 0.97f))
-                val layerCount = countLayersInGcode(outputGcode)
+                val preMetrics = scanPrePostProcessMetrics(outputGcode)
+                val layerCount = preMetrics.layerCount
                 val mmPerTool = nativeResult.usedFilamentMmPerExtruder
                 val metersByTool = List(toolCount) { idx ->
                     (mmPerTool.getOrElse(idx) { 0.0 }) / 1000.0
@@ -1153,7 +1193,7 @@ class ForgeSlicerRunner(private val context: Context) {
                 val totalMeters = (nativeResult.totalUsedFilamentMm / 1000.0).let { total ->
                     if (total > 0.0) total else metersByTool.sum()
                 }
-                val stats = SliceResult(
+                val baseStats = SliceResult(
                     gcodeFile = outputGcode,
                     estimatedTimeSeconds = nativeResult.estimatedTimeSeconds.toInt().coerceAtLeast(0),
                     filamentUsedMeters = totalMeters,
@@ -1161,7 +1201,19 @@ class ForgeSlicerRunner(private val context: Context) {
                     filamentUsedMetersByTool = metersByTool
                 )
 
-                postProcessGcode(outputGcode, config, stats)
+                postProcessGcode(
+                    outputGcode,
+                    config,
+                    baseStats,
+                    preScannedMetrics = preMetrics.maxZ to preMetrics.toolChangeCount
+                )
+                val analysis = ModelComplexityAnalyzer.fromCounts(
+                    fileSizeBytes = outputGcode.length(),
+                    layerCount = layerCount,
+                    linearCount = preMetrics.linearMoveCount,
+                    arcCount = preMetrics.arcMoveCount
+                )
+                val stats = baseStats.copy(gcodeAnalysis = analysis)
                 onProgress(SliceProgress("Done", 1.0f))
                 stats
             } finally {

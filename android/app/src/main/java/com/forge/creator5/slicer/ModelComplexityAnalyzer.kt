@@ -110,6 +110,22 @@ object ModelComplexityAnalyzer {
         }
 
         val estimatedExpandedSegments = linearCount.toLong() + arcCount.toLong() * 4L
+        return fromCounts(
+            fileSizeBytes = fileSizeBytes,
+            layerCount = layerCount,
+            linearCount = linearCount,
+            arcCount = arcCount,
+            estimatedExpandedSegments = estimatedExpandedSegments
+        )
+    }
+
+    fun fromCounts(
+        fileSizeBytes: Long,
+        layerCount: Int,
+        linearCount: Int,
+        arcCount: Int,
+        estimatedExpandedSegments: Long = linearCount.toLong() + arcCount.toLong() * 4L
+    ): SlicedGcodeAnalysis {
         val mb = fileSizeBytes / (1024.0 * 1024.0)
         // GLES 3.0 instanced VBOs handle millions of segments (~24B/segment); only skip truly extreme prints
         val skipHeavy3dPreview = estimatedExpandedSegments > 3_000_000L || fileSizeBytes > 60L * 1024L * 1024L

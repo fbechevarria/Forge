@@ -144,7 +144,12 @@ class ThreeMfAndSlicerTest {
         assertEquals("18", profile.printOptions["wipe_tower_width"])
         assertEquals("2", profile.printOptions["wipe_tower_brim_width"])
         assertEquals("1", profile.printOptions["wipe_tower_no_sparse_layers"])
-        assertEquals("25", profile.printOptions["wipe_tower_cone_angle"])
+        assertEquals("0", profile.printOptions["wipe_tower_cone_angle"])
+        assertEquals("160%", profile.printOptions["wipe_tower_extra_spacing"])
+        assertEquals("0.02", profile.printOptions["resolution"])
+        assertEquals("0.02", profile.printOptions["gcode_resolution"])
+        assertEquals("0.049", profile.printOptions["slice_closing_radius"])
+        assertTrue((profile.printOptions["threads"]?.toIntOrNull() ?: 0) in 2..6)
 
         // Default PLA toolhead aligns with Orca Creator 5 preset
         val plaTool = profile.toolheads[0]

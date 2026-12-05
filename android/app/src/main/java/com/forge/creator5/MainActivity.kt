@@ -148,8 +148,8 @@ class MainActivity : ComponentActivity() {
                                 printerDetail = printerState.detail,
                                 showMakerWorld = showMakerWorld,
                                 onShowMakerWorldChange = { showMakerWorld = it },
-                                onOpenInSlicer = { modelFile ->
-                                    slicerViewModel.importDownloadedFile(modelFile)
+                                onOpenInSlicer = { modelFile, pairedSlice ->
+                                    slicerViewModel.importDownloadedFile(modelFile, pairedSlice = pairedSlice)
                                     scope.launch { pagerState.animateScrollToPage(2) }
                                 },
                                 onPrintPairedGcode = { gcodeFile, mappings, toolCnt ->

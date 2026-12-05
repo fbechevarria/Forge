@@ -97,7 +97,7 @@ fun ModelsScreen(
     printerDetail: Creator5Detail?,
     showMakerWorld: Boolean,
     onShowMakerWorldChange: (Boolean) -> Unit,
-    onOpenInSlicer: (File) -> Unit,
+    onOpenInSlicer: (File, SavedSliceMatch?) -> Unit,
     onPrintPairedGcode: (File, List<MaterialMappingEntry>, Int) -> Unit
 ) {
     val context = LocalContext.current
@@ -153,7 +153,7 @@ fun ModelsScreen(
             onModelDownloaded = { downloadedFile ->
                 onShowMakerWorldChange(false)
                 refreshTick++
-                onOpenInSlicer(downloadedFile)
+                onOpenInSlicer(downloadedFile, null)
             }
         )
         return
@@ -324,7 +324,7 @@ fun ModelsScreen(
             items(filteredItems, key = { it.file.absolutePath }) { item ->
                 DownloadModelCard(
                     item = item,
-                    onOpenInSlicer = { onOpenInSlicer(item.file) },
+                    onOpenInSlicer = { onOpenInSlicer(item.file, item.pairedSlice) },
                     onPrint = { pendingPrintItem = item },
                     onDelete = { pendingDeleteItem = item }
                 )
@@ -522,7 +522,7 @@ private fun DownloadModelCard(
                     ) {
                         Icon(Icons.Default.Layers, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text("Slice Again", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text("View Slice", maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                    
                     Button(
