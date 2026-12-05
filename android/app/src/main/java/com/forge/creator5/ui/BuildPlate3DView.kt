@@ -23,9 +23,12 @@ import java.io.FileInputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
+import javax.microedition.khronos.egl.EGL10
 import javax.microedition.khronos.egl.EGLConfig
+import javax.microedition.khronos.egl.EGLDisplay
 import javax.microedition.khronos.opengles.GL10
 import kotlin.math.cos
+import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.math.sqrt
 
@@ -104,10 +107,56 @@ private class ForgeGLSurfaceView(context: Context) : GLSurfaceView(context) {
 
     init {
         setEGLContextClientVersion(3)
-        // Request 24-bit depth buffer to prevent Z-fighting / grainy artifacts on curved meshes
-        setEGLConfigChooser(8, 8, 8, 8, 24, 0)
+        // Request 4x MSAA + 24-bit depth buffer (with automatic fallback) to eliminate sub-pixel grain
+        setEGLConfigChooser(createMsaaConfigChooser())
         setRenderer(renderer)
         renderMode = RENDERMODE_WHEN_DIRTY
+    }
+
+    private fun createMsaaConfigChooser(): EGLConfigChooser = EGLConfigChooser { egl, display ->
+        val numConfigs = IntArray(1)
+        val candidates = listOf(
+            intArrayOf(
+                EGL10.EGL_RED_SIZE, 8,
+                EGL10.EGL_GREEN_SIZE, 8,
+                EGL10.EGL_BLUE_SIZE, 8,
+                EGL10.EGL_ALPHA_SIZE, 8,
+                EGL10.EGL_DEPTH_SIZE, 24,
+                EGL10.EGL_RENDERABLE_TYPE, 4,
+                EGL10.EGL_SAMPLE_BUFFERS, 1,
+                EGL10.EGL_SAMPLES, 4,
+                EGL10.EGL_NONE
+            ),
+            intArrayOf(
+                EGL10.EGL_RED_SIZE, 8,
+                EGL10.EGL_GREEN_SIZE, 8,
+                EGL10.EGL_BLUE_SIZE, 8,
+                EGL10.EGL_ALPHA_SIZE, 8,
+                EGL10.EGL_DEPTH_SIZE, 24,
+                EGL10.EGL_RENDERABLE_TYPE, 4,
+                EGL10.EGL_SAMPLE_BUFFERS, 1,
+                EGL10.EGL_SAMPLES, 2,
+                EGL10.EGL_NONE
+            ),
+            intArrayOf(
+                EGL10.EGL_RED_SIZE, 8,
+                EGL10.EGL_GREEN_SIZE, 8,
+                EGL10.EGL_BLUE_SIZE, 8,
+                EGL10.EGL_ALPHA_SIZE, 8,
+                EGL10.EGL_DEPTH_SIZE, 24,
+                EGL10.EGL_RENDERABLE_TYPE, 4,
+                EGL10.EGL_NONE
+            )
+        )
+        for (spec in candidates) {
+            val configs = arrayOfNulls<EGLConfig>(1)
+            if (egl.eglChooseConfig(display, spec, configs, 1, numConfigs) &&
+                numConfigs[0] > 0 && configs[0] != null
+            ) {
+                return@EGLConfigChooser configs[0]
+            }
+        }
+        throw IllegalStateException("No compatible EGLConfig found for Forge 3D viewport")
     }
 
     fun updateScene(
@@ -895,7 +944,7 @@ private class BuildPlateRenderer : GLSurfaceView.Renderer {
         val offsetX = -(raw.minX + raw.maxX) / 2f
         val offsetY = -(raw.minY + raw.maxY) / 2f
         val offsetZ = -(raw.minZ + raw.maxZ) / 2f
-        val perPartBudget = (300_000 / maxOf(1, parts.size)).coerceIn(40_000, 300_000)
+        val perPartBudget = (900_000 / maxOf(1, parts.size)).coerceIn(80_000, 900_000)
 
         return parts.mapNotNull { part ->
             loadStlToGpuVboSafely(part.stlFile, part.toolhead, offsetX, offsetY, offsetZ, perPartBudget)
@@ -935,19 +984,21 @@ private class BuildPlateRenderer : GLSurfaceView.Renderer {
         ox: Float,
         oy: Float,
         oz: Float,
-        maxTriangles: Int = 300_000
+        maxTriangles: Int = 900_000
     ): GpuMesh? {
         val summary = StlUtils.inspect(file)
         if (summary.triangleCount <= 0) return null
 
-        val stride = StlUtils.computePreviewStride(summary.triangleCount, maxTriangles)
-        val kept = ((summary.triangleCount + stride - 1) / stride).coerceAtLeast(1)
+        val useClustering = summary.triangleCount > maxTriangles
+        val kept = minOf(summary.triangleCount, maxTriangles).coerceAtLeast(1)
+        val maxSpan = maxOf(summary.bounds.sizeX, summary.bounds.sizeY, summary.bounds.sizeZ, 1f)
+        val gridRes = sqrt(maxTriangles.toFloat() * 0.5f).coerceIn(48f, 320f)
+        val cellSize = if (useClustering) (maxSpan / gridRes).coerceAtLeast(0.05f) else 0f
 
         // Interleaved [x, y, z, nx, ny, nz] * 3 verts per triangle = 18 floats per kept triangle
         val staging = ensureStagingBuffer(kept * 18)
         staging.clear()
 
-        var validSeen = 0
         var emittedTris = 0
 
         fun pushTriangle(
@@ -961,11 +1012,36 @@ private class BuildPlateRenderer : GLSurfaceView.Renderer {
             ) {
                 return
             }
-            if ((validSeen++ % stride) != 0 || emittedTris >= kept) return
+            if (emittedTris >= kept) return
 
-            val x1 = ax + ox; val y1 = ay + oy; val z1 = az + oz
-            val x2 = bx + ox; val y2 = by + oy; val z2 = bz + oz
-            val x3 = cx + ox; val y3 = cy + oy; val z3 = cz + oz
+            val x1: Float; val y1: Float; val z1: Float
+            val x2: Float; val y2: Float; val z2: Float
+            val x3: Float; val y3: Float; val z3: Float
+
+            if (useClustering) {
+                val ix1 = ((ax + ox) / cellSize).roundToInt()
+                val iy1 = ((ay + oy) / cellSize).roundToInt()
+                val iz1 = ((az + oz) / cellSize).roundToInt()
+                val ix2 = ((bx + ox) / cellSize).roundToInt()
+                val iy2 = ((by + oy) / cellSize).roundToInt()
+                val iz2 = ((bz + oz) / cellSize).roundToInt()
+                val ix3 = ((cx + ox) / cellSize).roundToInt()
+                val iy3 = ((cy + oy) / cellSize).roundToInt()
+                val iz3 = ((cz + oz) / cellSize).roundToInt()
+                if ((ix1 == ix2 && iy1 == iy2 && iz1 == iz2) ||
+                    (ix2 == ix3 && iy2 == iy3 && iz2 == iz3) ||
+                    (ix1 == ix3 && iy1 == iy3 && iz1 == iz3)
+                ) {
+                    return
+                }
+                x1 = ix1 * cellSize; y1 = iy1 * cellSize; z1 = iz1 * cellSize
+                x2 = ix2 * cellSize; y2 = iy2 * cellSize; z2 = iz2 * cellSize
+                x3 = ix3 * cellSize; y3 = iy3 * cellSize; z3 = iz3 * cellSize
+            } else {
+                x1 = ax + ox; y1 = ay + oy; z1 = az + oz
+                x2 = bx + ox; y2 = by + oy; z2 = bz + oz
+                x3 = cx + ox; y3 = cy + oy; z3 = cz + oz
+            }
 
             val ux = x2 - x1; val uy = y2 - y1; val uz = z2 - z1
             val vx = x3 - x1; val vy = y3 - y1; val vz = z3 - z1
@@ -1223,7 +1299,7 @@ private class BuildPlateRenderer : GLSurfaceView.Renderer {
         """
 
         private const val LIT_FS = """#version 300 es
-            precision mediump float;
+            precision highp float;
             uniform vec4 uColor;
             in vec3 vNormal;
             out vec4 fragColor;
