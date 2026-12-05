@@ -5,6 +5,7 @@ import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.InputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.cos
@@ -19,22 +20,113 @@ object StlUtils {
     )
 
     /**
-     * Inspects a binary or ASCII STL file for triangle count and 3D bounding box.
+     * Computes a ceiling decimation stride so the kept triangle count never exceeds [maxTriangles].
      */
-    fun inspect(file: File): StlSummary {
-        val len = file.length()
-        if (len >= 84) {
-            val headerAndCount = ByteArray(84)
-            FileInputStream(file).use { it.read(headerAndCount) }
-            val triCount = ByteBuffer.wrap(headerAndCount, 80, 4)
-                .order(ByteOrder.LITTLE_ENDIAN)
-                .int
-            val expectedBinarySize = 84L + triCount.toLong() * 50L
-            if (triCount > 0 && expectedBinarySize == len) {
-                return inspectBinary(file, triCount)
+    fun computePreviewStride(triCount: Int, maxTriangles: Int): Int {
+        if (triCount <= 0 || maxTriangles <= 0 || triCount <= maxTriangles) return 1
+        return ((triCount.toLong() + maxTriangles.toLong() - 1L) / maxTriangles.toLong())
+            .toInt()
+            .coerceAtLeast(1)
+    }
+
+    /**
+     * Skips up to [bytes] bytes reliably across short InputStream skips.
+     */
+    fun skipFully(input: InputStream, bytes: Long) {
+        var remaining = bytes
+        val scratch = ByteArray(1024)
+        while (remaining > 0L) {
+            val skipped = input.skip(remaining)
+            if (skipped > 0L) {
+                remaining -= skipped
+            } else {
+                val read = input.read(scratch, 0, minOf(remaining, scratch.size.toLong()).toInt())
+                if (read <= 0) break
+                remaining -= read
             }
         }
-        return inspectAscii(file)
+    }
+
+    /**
+     * Inspects a binary or ASCII STL file for triangle count and 3D bounding box.
+     * Supports padded binary STLs, rejects corrupt/non-STL binary archives safely, and skips NaN/Inf vertices.
+     */
+    fun inspect(file: File): StlSummary {
+        if (!file.exists()) {
+            return StlSummary(0, BoundingBox(0f, 0f, 0f, 0f, 0f, 0f), isBinary = true)
+        }
+        val len = file.length()
+        if (len < 15L) {
+            return StlSummary(0, BoundingBox(0f, 0f, 0f, 0f, 0f, 0f), isBinary = true)
+        }
+
+        val prefixLen = minOf(len, 4096L).toInt()
+        val prefix = ByteArray(prefixLen)
+        val bytesRead = FileInputStream(file).use { input ->
+            var total = 0
+            while (total < prefixLen) {
+                val r = input.read(prefix, total, prefixLen - total)
+                if (r <= 0) break
+                total += r
+            }
+            total
+        }
+        if (bytesRead < 15) {
+            return StlSummary(0, BoundingBox(0f, 0f, 0f, 0f, 0f, 0f), isBinary = true)
+        }
+
+        // Reject common non-STL binary formats before attempting ASCII line reads
+        val isZip = prefix[0] == 0x50.toByte() && prefix[1] == 0x4B.toByte() &&
+            prefix[2] == 0x03.toByte() && prefix[3] == 0x04.toByte()
+        val isPng = prefix[0] == 0x89.toByte() && prefix[1] == 0x50.toByte() &&
+            prefix[2] == 0x4E.toByte() && prefix[3] == 0x47.toByte()
+        val isJpg = prefix[0] == 0xFF.toByte() && prefix[1] == 0xD8.toByte() &&
+            prefix[2] == 0xFF.toByte()
+        val isPdf = prefix[0] == 0x25.toByte() && prefix[1] == 0x50.toByte() &&
+            prefix[2] == 0x44.toByte() && prefix[3] == 0x46.toByte()
+        if (isZip || isPng || isJpg || isPdf) {
+            return StlSummary(0, BoundingBox(0f, 0f, 0f, 0f, 0f, 0f), isBinary = true)
+        }
+
+        // Exact binary STL size match first
+        val rawTriCount = if (bytesRead >= 84) {
+            ByteBuffer.wrap(prefix, 80, 4).order(ByteOrder.LITTLE_ENDIAN).int.toLong() and 0xFFFFFFFFL
+        } else {
+            -1L
+        }
+        if (rawTriCount in 1L..50_000_000L && 84L + rawTriCount * 50L == len) {
+            return inspectBinary(file, rawTriCount.toInt())
+        }
+
+        // ASCII STL detection (must have no NUL bytes, start with "solid", and contain STL keywords)
+        var hasNul = false
+        for (i in 0 until bytesRead) {
+            if (prefix[i] == 0.toByte()) {
+                hasNul = true
+                break
+            }
+        }
+        if (!hasNul) {
+            val headText = String(prefix, 0, bytesRead, Charsets.US_ASCII)
+            val trimmedHead = headText.trimStart()
+            if (trimmedHead.startsWith("solid", ignoreCase = true) &&
+                (headText.contains("facet", ignoreCase = true) ||
+                    headText.contains("vertex", ignoreCase = true) ||
+                    headText.contains("endsolid", ignoreCase = true))
+            ) {
+                return inspectAscii(file)
+            }
+        }
+
+        // Padded or truncated binary STL fallback
+        if (len >= 134L && rawTriCount in 1L..50_000_000L) {
+            val maxAvailableTris = (len - 84L) / 50L
+            if (maxAvailableTris > 0L) {
+                return inspectBinary(file, minOf(rawTriCount, maxAvailableTris).toInt())
+            }
+        }
+
+        return StlSummary(0, BoundingBox(0f, 0f, 0f, 0f, 0f, 0f), isBinary = true)
     }
 
     private fun inspectBinary(file: File, triCount: Int): StlSummary {
@@ -44,12 +136,13 @@ object StlUtils {
         var maxX = Float.NEGATIVE_INFINITY
         var maxY = Float.NEGATIVE_INFINITY
         var maxZ = Float.NEGATIVE_INFINITY
+        var validTris = 0
 
         val triBuf = ByteArray(50)
         val bb = ByteBuffer.wrap(triBuf).order(ByteOrder.LITTLE_ENDIAN)
 
         BufferedInputStream(FileInputStream(file), 64 * 1024).use { input ->
-            input.skip(84)
+            skipFully(input, 84L)
             repeat(triCount) {
                 var offset = 0
                 while (offset < 50) {
@@ -58,25 +151,30 @@ object StlUtils {
                     offset += read
                 }
                 if (offset == 50) {
-                    // 3 vertices start at bytes 12, 24, 36
-                    for (v in 0 until 3) {
-                        val base = 12 + v * 12
-                        val x = bb.getFloat(base)
-                        val y = bb.getFloat(base + 4)
-                        val z = bb.getFloat(base + 8)
-                        if (x < minX) minX = x
-                        if (y < minY) minY = y
-                        if (z < minZ) minZ = z
-                        if (x > maxX) maxX = x
-                        if (y > maxY) maxY = y
-                        if (z > maxZ) maxZ = z
+                    val x1 = bb.getFloat(12); val y1 = bb.getFloat(16); val z1 = bb.getFloat(20)
+                    val x2 = bb.getFloat(24); val y2 = bb.getFloat(28); val z2 = bb.getFloat(32)
+                    val x3 = bb.getFloat(36); val y3 = bb.getFloat(40); val z3 = bb.getFloat(44)
+                    if (x1.isFinite() && y1.isFinite() && z1.isFinite() &&
+                        x2.isFinite() && y2.isFinite() && z2.isFinite() &&
+                        x3.isFinite() && y3.isFinite() && z3.isFinite()
+                    ) {
+                        if (x1 < minX) minX = x1; if (x1 > maxX) maxX = x1
+                        if (y1 < minY) minY = y1; if (y1 > maxY) maxY = y1
+                        if (z1 < minZ) minZ = z1; if (z1 > maxZ) maxZ = z1
+                        if (x2 < minX) minX = x2; if (x2 > maxX) maxX = x2
+                        if (y2 < minY) minY = y2; if (y2 > maxY) maxY = y2
+                        if (z2 < minZ) minZ = z2; if (z2 > maxZ) maxZ = z2
+                        if (x3 < minX) minX = x3; if (x3 > maxX) maxX = x3
+                        if (y3 < minY) minY = y3; if (y3 > maxY) maxY = y3
+                        if (z3 < minZ) minZ = z3; if (z3 > maxZ) maxZ = z3
+                        validTris++
                     }
                 }
             }
         }
 
         return StlSummary(
-            triangleCount = triCount,
+            triangleCount = validTris,
             bounds = safeBounds(minX, minY, minZ, maxX, maxY, maxZ),
             isBinary = true
         )
@@ -90,23 +188,24 @@ object StlUtils {
         var maxY = Float.NEGATIVE_INFINITY
         var maxZ = Float.NEGATIVE_INFINITY
         var vertexCount = 0
+        val wsRe = Regex("\\s+")
 
         file.bufferedReader().useLines { lines ->
             for (raw in lines) {
+                if (raw.length > 4096 || raw.indexOf('\u0000') >= 0) break
                 val line = raw.trim()
-                if (line.startsWith("vertex ")) {
-                    val parts = line.split(Regex("\\s+"))
+                if (line.startsWith("vertex", ignoreCase = true) && line.length > 6 && line[6].isWhitespace()) {
+                    val parts = line.split(wsRe)
                     if (parts.size >= 4) {
                         val x = parts[1].toFloatOrNull() ?: continue
                         val y = parts[2].toFloatOrNull() ?: continue
                         val z = parts[3].toFloatOrNull() ?: continue
-                        if (x < minX) minX = x
-                        if (y < minY) minY = y
-                        if (z < minZ) minZ = z
-                        if (x > maxX) maxX = x
-                        if (y > maxY) maxY = y
-                        if (z > maxZ) maxZ = z
-                        vertexCount++
+                        if (x.isFinite() && y.isFinite() && z.isFinite()) {
+                            if (x < minX) minX = x; if (x > maxX) maxX = x
+                            if (y < minY) minY = y; if (y > maxY) maxY = y
+                            if (z < minZ) minZ = z; if (z > maxZ) maxZ = z
+                            vertexCount++
+                        }
                     }
                 }
             }
@@ -198,29 +297,46 @@ object StlUtils {
             }
             return inspect(outFile).bounds
         }
-        val len = inFile.length()
-        if (len >= 84) {
+        val summary = inspect(inFile)
+        if (summary.triangleCount <= 0) {
+            if (inFile.absolutePath != outFile.absolutePath) {
+                inFile.copyTo(outFile, overwrite = true)
+            }
+            return summary.bounds
+        }
+        if (summary.isBinary) {
+            val triCount = ((inFile.length() - 84L) / 50L).toInt().coerceAtLeast(0)
+            var minX = Float.POSITIVE_INFINITY; var minY = Float.POSITIVE_INFINITY; var minZ = Float.POSITIVE_INFINITY
+            var maxX = Float.NEGATIVE_INFINITY; var maxY = Float.NEGATIVE_INFINITY; var maxZ = Float.NEGATIVE_INFINITY
             val header = ByteArray(84)
-            FileInputStream(inFile).use { it.read(header) }
-            val triCount = ByteBuffer.wrap(header, 80, 4).order(ByteOrder.LITTLE_ENDIAN).int
-            if (triCount > 0 && 84L + triCount.toLong() * 50L == len) {
-                var minX = Float.POSITIVE_INFINITY; var minY = Float.POSITIVE_INFINITY; var minZ = Float.POSITIVE_INFINITY
-                var maxX = Float.NEGATIVE_INFINITY; var maxY = Float.NEGATIVE_INFINITY; var maxZ = Float.NEGATIVE_INFINITY
-                val triBuf = ByteArray(50)
-                val bb = ByteBuffer.wrap(triBuf).order(ByteOrder.LITTLE_ENDIAN)
+            val triBuf = ByteArray(50)
+            val bb = ByteBuffer.wrap(triBuf).order(ByteOrder.LITTLE_ENDIAN)
 
-                BufferedInputStream(FileInputStream(inFile), 64 * 1024).use { input ->
-                    input.skip(84)
-                    BufferedOutputStream(FileOutputStream(outFile), 64 * 1024).use { out ->
-                        out.write(header)
-                        repeat(triCount) {
-                            var offset = 0
-                            while (offset < 50) {
-                                val r = input.read(triBuf, offset, 50 - offset)
-                                if (r <= 0) break
-                                offset += r
-                            }
-                            if (offset == 50) {
+            BufferedInputStream(FileInputStream(inFile), 64 * 1024).use { input ->
+                var hdrRead = 0
+                while (hdrRead < 84) {
+                    val r = input.read(header, hdrRead, 84 - hdrRead)
+                    if (r <= 0) break
+                    hdrRead += r
+                }
+                ByteBuffer.wrap(header, 80, 4).order(ByteOrder.LITTLE_ENDIAN).putInt(triCount)
+                BufferedOutputStream(FileOutputStream(outFile), 64 * 1024).use { out ->
+                    out.write(header)
+                    repeat(triCount) {
+                        var offset = 0
+                        while (offset < 50) {
+                            val r = input.read(triBuf, offset, 50 - offset)
+                            if (r <= 0) break
+                            offset += r
+                        }
+                        if (offset == 50) {
+                            val x1 = bb.getFloat(12); val y1 = bb.getFloat(16); val z1 = bb.getFloat(20)
+                            val x2 = bb.getFloat(24); val y2 = bb.getFloat(28); val z2 = bb.getFloat(32)
+                            val x3 = bb.getFloat(36); val y3 = bb.getFloat(40); val z3 = bb.getFloat(44)
+                            if (x1.isFinite() && y1.isFinite() && z1.isFinite() &&
+                                x2.isFinite() && y2.isFinite() && z2.isFinite() &&
+                                x3.isFinite() && y3.isFinite() && z3.isFinite()
+                            ) {
                                 for (v in 0 until 3) {
                                     val base = 12 + v * 12
                                     val x = bb.getFloat(base) + dx
@@ -233,13 +349,13 @@ object StlUtils {
                                     if (y < minY) minY = y; if (y > maxY) maxY = y
                                     if (z < minZ) minZ = z; if (z > maxZ) maxZ = z
                                 }
-                                out.write(triBuf)
                             }
+                            out.write(triBuf)
                         }
                     }
                 }
-                return safeBounds(minX, minY, minZ, maxX, maxY, maxZ)
             }
+            return safeBounds(minX, minY, minZ, maxX, maxY, maxZ)
         }
         return writeTransformedBinaryStl(
             inFile = inFile,
@@ -344,15 +460,22 @@ object StlUtils {
         }
 
         if (summary.isBinary) {
+            val rawHeaderCount = run {
+                val h = ByteArray(84)
+                FileInputStream(inFile).use { it.read(h) }
+                ByteBuffer.wrap(h, 80, 4).order(ByteOrder.LITTLE_ENDIAN).int.toLong() and 0xFFFFFFFFL
+            }
+            val avail = ((inFile.length() - 84L) / 50L).coerceAtLeast(0L)
+            val recordCount = minOf(rawHeaderCount, avail).toInt()
             val inTri = ByteArray(50)
             val inBb = ByteBuffer.wrap(inTri).order(ByteOrder.LITTLE_ENDIAN)
             BufferedInputStream(FileInputStream(inFile), 64 * 1024).use { input ->
-                input.skip(84)
+                skipFully(input, 84L)
                 BufferedOutputStream(FileOutputStream(outFile), 64 * 1024).use { out ->
                     out.write(header)
                     out.write(countBuf)
 
-                    repeat(triCount) {
+                    repeat(recordCount) {
                         var offset = 0
                         while (offset < 50) {
                             val r = input.read(inTri, offset, 50 - offset)
@@ -360,12 +483,15 @@ object StlUtils {
                             offset += r
                         }
                         if (offset == 50) {
-                            emitTransformedTriangle(
-                                out,
-                                inBb.getFloat(12), inBb.getFloat(16), inBb.getFloat(20),
-                                inBb.getFloat(24), inBb.getFloat(28), inBb.getFloat(32),
-                                inBb.getFloat(36), inBb.getFloat(40), inBb.getFloat(44)
-                            )
+                            val x1 = inBb.getFloat(12); val y1 = inBb.getFloat(16); val z1 = inBb.getFloat(20)
+                            val x2 = inBb.getFloat(24); val y2 = inBb.getFloat(28); val z2 = inBb.getFloat(32)
+                            val x3 = inBb.getFloat(36); val y3 = inBb.getFloat(40); val z3 = inBb.getFloat(44)
+                            if (x1.isFinite() && y1.isFinite() && z1.isFinite() &&
+                                x2.isFinite() && y2.isFinite() && z2.isFinite() &&
+                                x3.isFinite() && y3.isFinite() && z3.isFinite()
+                            ) {
+                                emitTransformedTriangle(out, x1, y1, z1, x2, y2, z2, x3, y3, z3)
+                            }
                         }
                     }
                 }
@@ -380,12 +506,13 @@ object StlUtils {
                 inFile.bufferedReader().useLines { lines ->
                     for (raw in lines) {
                         val line = raw.trim()
-                        if (line.startsWith("vertex ")) {
+                        if (line.startsWith("vertex", ignoreCase = true) && line.length > 6 && line[6].isWhitespace()) {
                             val parts = line.split(wsRe)
                             if (parts.size >= 4) {
                                 val x = parts[1].toFloatOrNull() ?: continue
                                 val y = parts[2].toFloatOrNull() ?: continue
                                 val z = parts[3].toFloatOrNull() ?: continue
+                                if (!x.isFinite() || !y.isFinite() || !z.isFinite()) continue
                                 val base = vIdx * 3
                                 verts[base] = x
                                 verts[base + 1] = y

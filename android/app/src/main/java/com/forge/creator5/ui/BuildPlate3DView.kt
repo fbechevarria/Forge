@@ -4,6 +4,7 @@ import android.content.Context
 import android.opengl.GLES20
 import android.opengl.GLSurfaceView
 import android.opengl.Matrix
+import android.util.Log
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import androidx.compose.runtime.Composable
@@ -47,6 +48,8 @@ fun BuildPlate3DView(
     mode: ViewportMode,
     gcodePreview: GcodePreviewData?,
     maxVisibleLayer: Int,
+    showTravelMoves: Boolean = true,
+    activeLayerMoveLimit: Int = Int.MAX_VALUE,
     bedWidthMm: Float = 256f,
     bedDepthMm: Float = 256f,
     modifier: Modifier = Modifier
@@ -64,6 +67,8 @@ fun BuildPlate3DView(
                 mode = mode,
                 gcodePreview = gcodePreview,
                 maxVisibleLayer = maxVisibleLayer,
+                showTravelMoves = showTravelMoves,
+                activeLayerMoveLimit = activeLayerMoveLimit,
                 bedWidthMm = bedWidthMm,
                 bedDepthMm = bedDepthMm
             )
@@ -112,6 +117,8 @@ private class ForgeGLSurfaceView(context: Context) : GLSurfaceView(context) {
         mode: ViewportMode,
         gcodePreview: GcodePreviewData?,
         maxVisibleLayer: Int,
+        showTravelMoves: Boolean,
+        activeLayerMoveLimit: Int,
         bedWidthMm: Float,
         bedDepthMm: Float
     ) {
@@ -123,6 +130,8 @@ private class ForgeGLSurfaceView(context: Context) : GLSurfaceView(context) {
                 newMode = mode,
                 gcodePreview = gcodePreview,
                 visibleLayer = maxVisibleLayer,
+                newShowTravelMoves = showTravelMoves,
+                newActiveLayerMoveLimit = activeLayerMoveLimit,
                 newBedWidth = bedWidthMm,
                 newBedDepth = bedDepthMm
             )
@@ -167,6 +176,8 @@ private class BuildPlateRenderer : GLSurfaceView.Renderer {
 
     private var mode = ViewportMode.MODEL_3D
     private var maxVisibleLayer = Int.MAX_VALUE
+    private var showTravelMoves = true
+    private var activeLayerMoveLimit = Int.MAX_VALUE
     private var slotColors: List<FloatArray> = defaultToolColors()
     private var transform = PartTransform()
     private var combinedRawBounds: BoundingBox? = null
@@ -176,6 +187,10 @@ private class BuildPlateRenderer : GLSurfaceView.Renderer {
 
     private var gcodeRef: GcodePreviewData? = null
     private var gpuLayers: List<GpuLayer> = emptyList()
+    private var activeLayerCache: ActiveLayerPlaybackCache? = null
+
+    private var nozzleTipMesh: GpuMesh? = null
+    private var nozzleCollarMesh: GpuMesh? = null
 
     private lateinit var gridBuffer: FloatBuffer
     private var gridVertexCount = 0
@@ -190,6 +205,8 @@ private class BuildPlateRenderer : GLSurfaceView.Renderer {
     private val rotationMatrix = FloatArray(16)
     private val identityMatrix = FloatArray(16).apply { Matrix.setIdentityM(this, 0) }
     private val modelMvpMatrix = FloatArray(16)
+    private val nozzleModelMatrix = FloatArray(16)
+    private val nozzleMvpMatrix = FloatArray(16)
 
     private class GpuMesh(
         val vertexBuffer: FloatBuffer,
@@ -206,7 +223,18 @@ private class BuildPlateRenderer : GLSurfaceView.Renderer {
     private class GpuLayer(
         val layerIndex: Int,
         val zHeight: Float,
-        val byTool: Map<Int, GpuBeadMesh>
+        val byTool: Map<Int, GpuBeadMesh>,
+        val travelBuffer: FloatBuffer?,
+        val travelVertexCount: Int
+    )
+
+    private class ActiveLayerPlaybackCache(
+        val layerIndex: Int,
+        val moveCount: Int,
+        val byTool: Map<Int, GpuBeadMesh>,
+        val toolVertPrefix: Map<Int, IntArray>,
+        val travelBuffer: FloatBuffer?,
+        val travelVertPrefix: IntArray
     )
 
     fun orbitBy(dAzimuth: Float, dElevation: Float) {
@@ -226,6 +254,8 @@ private class BuildPlateRenderer : GLSurfaceView.Renderer {
         newMode: ViewportMode,
         gcodePreview: GcodePreviewData?,
         visibleLayer: Int,
+        newShowTravelMoves: Boolean,
+        newActiveLayerMoveLimit: Int,
         newBedWidth: Float,
         newBedDepth: Float
     ) {
@@ -239,6 +269,8 @@ private class BuildPlateRenderer : GLSurfaceView.Renderer {
         mode = newMode
         transform = newTransform
         maxVisibleLayer = visibleLayer
+        showTravelMoves = newShowTravelMoves
+        activeLayerMoveLimit = newActiveLayerMoveLimit
         // Lift very dark filament colors (like #1B1B1B black PLA) slightly so they stay legible on dark canvas
         slotColors = colors.map { c ->
             floatArrayOf(
@@ -277,11 +309,14 @@ private class BuildPlateRenderer : GLSurfaceView.Renderer {
 
         if (gcodePreview !== gcodeRef) {
             gcodeRef = gcodePreview
+            activeLayerCache = null
             gpuLayers = gcodePreview?.layers?.map { layer ->
                 val map = layer.segmentsByTool.mapValues { (_, arr) ->
                     buildBeadMesh(arr, layer.layerHeight)
                 }
-                GpuLayer(layer.layerIndex, layer.zHeight, map)
+                val travelVerts = layer.travelSegments.size / 3
+                val travelBuf = if (travelVerts > 0) toFloatBuffer(layer.travelSegments) else null
+                GpuLayer(layer.layerIndex, layer.zHeight, map, travelBuf, travelVerts)
             }.orEmpty()
         }
     }
@@ -294,6 +329,7 @@ private class BuildPlateRenderer : GLSurfaceView.Renderer {
         flatProgram = compileProgram(FLAT_VS, FLAT_FS)
         litProgram = compileProgram(LIT_VS, LIT_FS)
         buildGridGeometry()
+        buildNozzleGeometry()
     }
 
     override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
@@ -335,16 +371,21 @@ private class BuildPlateRenderer : GLSurfaceView.Renderer {
         GLES20.glLineWidth(1.5f)
         drawLines(gridBuffer, gridVertexCount, floatArrayOf(0.22f, 0.26f, 0.34f, 1f))
 
-        // 2. Draw either Pre-Slice 3D Models or Post-Slice Lit 3D Bead Toolpaths
+        // 2. Draw either Pre-Slice 3D Models or Post-Slice Lit 3D Bead Toolpaths + Travel + Nozzle
         if (mode == ViewportMode.SLICED_LAYERS && gpuLayers.isNotEmpty()) {
             val topVisible = maxVisibleLayer.coerceIn(0, gpuLayers.last().layerIndex)
+            val sourceLayer = gcodeRef?.layers?.getOrNull(topVisible)
+            if (sourceLayer != null && activeLayerCache?.layerIndex != topVisible) {
+                activeLayerCache = buildActiveLayerCache(sourceLayer)
+            }
+            val activeCache = activeLayerCache?.takeIf { it.layerIndex == topVisible }
+
+            // Lower layers (full extrusion beads)
             for (layer in gpuLayers) {
-                if (layer.layerIndex > topVisible) break
-                val isTopLayer = layer.layerIndex == topVisible
-                // Subtle alternating shade per layer so individual layer lines read crisply
+                if (layer.layerIndex >= topVisible) break
                 val stripe = if (layer.layerIndex % 2 == 0) 1.0f else 0.90f
                 val depthFade = 0.78f + 0.22f * (layer.layerIndex.toFloat() / maxOf(1, topVisible).toFloat())
-                val mult = if (isTopLayer) 1.18f else stripe * depthFade
+                val mult = stripe * depthFade
 
                 for ((tool, beadMesh) in layer.byTool) {
                     val baseCol = slotColors.getOrElse(tool) { floatArrayOf(1f, 0.42f, 0.21f, 1f) }
@@ -355,6 +396,75 @@ private class BuildPlateRenderer : GLSurfaceView.Renderer {
                         1f
                     )
                     drawLitBeadMesh(beadMesh, col)
+                }
+            }
+
+            // Active top layer (supports incremental move scrubbing & playback)
+            val clampedMoveLimit = if (activeCache != null && activeCache.moveCount > 0) {
+                activeLayerMoveLimit.coerceIn(0, activeCache.moveCount)
+            } else {
+                Int.MAX_VALUE
+            }
+            val activeBeads = if (activeCache != null && activeCache.moveCount > 0) {
+                activeCache.byTool
+            } else {
+                gpuLayers[topVisible].byTool
+            }
+            for ((tool, beadMesh) in activeBeads) {
+                val vertLimit = if (activeCache != null && activeCache.moveCount > 0) {
+                    activeCache.toolVertPrefix[tool]?.getOrNull(clampedMoveLimit) ?: 0
+                } else {
+                    beadMesh.vertexCount
+                }
+                if (vertLimit <= 0) continue
+                val baseCol = slotColors.getOrElse(tool) { floatArrayOf(1f, 0.42f, 0.21f, 1f) }
+                val col = floatArrayOf(
+                    (baseCol[0] * 1.18f).coerceIn(0.16f, 1f),
+                    (baseCol[1] * 1.18f).coerceIn(0.16f, 1f),
+                    (baseCol[2] * 1.18f).coerceIn(0.16f, 1f),
+                    1f
+                )
+                drawLitBeadMesh(beadMesh, col, vertLimit)
+            }
+
+            // Toolhead travel lines (faint below, bright cyan on active layer)
+            if (showTravelMoves) {
+                GLES20.glEnable(GLES20.GL_BLEND)
+                GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA)
+
+                GLES20.glLineWidth(1.0f)
+                val lowerTravelColor = floatArrayOf(0.20f, 0.72f, 0.95f, 0.14f)
+                for (layer in gpuLayers) {
+                    if (layer.layerIndex >= topVisible) break
+                    val buf = layer.travelBuffer
+                    if (buf != null && layer.travelVertexCount > 0) {
+                        drawLines(buf, layer.travelVertexCount, lowerTravelColor)
+                    }
+                }
+
+                GLES20.glLineWidth(2.2f)
+                val activeTravelColor = floatArrayOf(0.22f, 0.90f, 1.0f, 0.92f)
+                if (activeCache != null && activeCache.moveCount > 0) {
+                    val tVerts = activeCache.travelVertPrefix.getOrNull(clampedMoveLimit) ?: 0
+                    val tBuf = activeCache.travelBuffer
+                    if (tBuf != null && tVerts > 0) {
+                        drawLines(tBuf, tVerts, activeTravelColor)
+                    }
+                } else {
+                    val layer = gpuLayers[topVisible]
+                    val tBuf = layer.travelBuffer
+                    if (tBuf != null && layer.travelVertexCount > 0) {
+                        drawLines(tBuf, layer.travelVertexCount, activeTravelColor)
+                    }
+                }
+                GLES20.glDisable(GLES20.GL_BLEND)
+            }
+
+            // 3D Nozzle positioned at the current move on the active layer
+            if (sourceLayer != null && sourceLayer.moveCount > 0) {
+                val tip = sourceLayer.nozzleTipAt(clampedMoveLimit)
+                if (tip != null) {
+                    drawNozzleAt(tip[0], tip[1], tip[2], tip[3].toInt())
                 }
             }
         } else {
@@ -381,9 +491,27 @@ private class BuildPlateRenderer : GLSurfaceView.Renderer {
             }
             for (mesh in loadedMeshes) {
                 val col = slotColors.getOrElse(mesh.toolhead) { floatArrayOf(1f, 0.42f, 0.21f, 1f) }
-                drawLitMesh(mesh, col)
+                drawLitMesh(mesh, col, modelMvpMatrix, rotationMatrix)
             }
         }
+    }
+
+    private fun drawNozzleAt(x: Float, y: Float, z: Float, toolhead: Int) {
+        val tip = nozzleTipMesh ?: return
+        val collar = nozzleCollarMesh ?: return
+        Matrix.setIdentityM(nozzleModelMatrix, 0)
+        Matrix.translateM(nozzleModelMatrix, 0, x, y, z)
+        Matrix.multiplyMM(nozzleMvpMatrix, 0, mvpMatrix, 0, nozzleModelMatrix, 0)
+
+        drawLitMesh(tip, floatArrayOf(0.95f, 0.76f, 0.28f, 1f), nozzleMvpMatrix, identityMatrix)
+        val baseCol = slotColors.getOrElse(toolhead) { floatArrayOf(0.22f, 0.74f, 0.97f, 1f) }
+        val collarCol = floatArrayOf(
+            baseCol[0].coerceAtLeast(0.30f),
+            baseCol[1].coerceAtLeast(0.30f),
+            baseCol[2].coerceAtLeast(0.30f),
+            1f
+        )
+        drawLitMesh(collar, collarCol, nozzleMvpMatrix, identityMatrix)
     }
 
     private fun drawLines(buffer: FloatBuffer, vertexCount: Int, color: FloatArray) {
@@ -402,7 +530,12 @@ private class BuildPlateRenderer : GLSurfaceView.Renderer {
         GLES20.glDisableVertexAttribArray(posHandle)
     }
 
-    private fun drawLitMesh(mesh: GpuMesh, color: FloatArray) {
+    private fun drawLitMesh(
+        mesh: GpuMesh,
+        color: FloatArray,
+        mvp: FloatArray,
+        rot: FloatArray
+    ) {
         if (mesh.vertexCount <= 0) return
         GLES20.glUseProgram(litProgram)
         val posHandle = GLES20.glGetAttribLocation(litProgram, "aPos")
@@ -411,8 +544,8 @@ private class BuildPlateRenderer : GLSurfaceView.Renderer {
         val rotHandle = GLES20.glGetUniformLocation(litProgram, "uRot")
         val colHandle = GLES20.glGetUniformLocation(litProgram, "uColor")
 
-        GLES20.glUniformMatrix4fv(mvpHandle, 1, false, modelMvpMatrix, 0)
-        GLES20.glUniformMatrix4fv(rotHandle, 1, false, rotationMatrix, 0)
+        GLES20.glUniformMatrix4fv(mvpHandle, 1, false, mvp, 0)
+        GLES20.glUniformMatrix4fv(rotHandle, 1, false, rot, 0)
         GLES20.glUniform4fv(colHandle, 1, color, 0)
 
         GLES20.glEnableVertexAttribArray(posHandle)
@@ -429,8 +562,9 @@ private class BuildPlateRenderer : GLSurfaceView.Renderer {
         GLES20.glDisableVertexAttribArray(normHandle)
     }
 
-    private fun drawLitBeadMesh(mesh: GpuBeadMesh, color: FloatArray) {
-        if (mesh.vertexCount <= 0) return
+    private fun drawLitBeadMesh(mesh: GpuBeadMesh, color: FloatArray, vertCount: Int = mesh.vertexCount) {
+        val count = vertCount.coerceIn(0, mesh.vertexCount)
+        if (count <= 0) return
         GLES20.glUseProgram(litProgram)
         val posHandle = GLES20.glGetAttribLocation(litProgram, "aPos")
         val normHandle = GLES20.glGetAttribLocation(litProgram, "aNormal")
@@ -451,10 +585,89 @@ private class BuildPlateRenderer : GLSurfaceView.Renderer {
         mesh.buffer.position(3)
         GLES20.glVertexAttribPointer(normHandle, 3, GLES20.GL_FLOAT, false, strideBytes, mesh.buffer)
 
-        GLES20.glDrawArrays(GLES20.GL_TRIANGLES, 0, mesh.vertexCount)
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLES, 0, count)
 
         GLES20.glDisableVertexAttribArray(posHandle)
         GLES20.glDisableVertexAttribArray(normHandle)
+    }
+
+    private fun buildActiveLayerCache(layer: com.forge.creator5.slicer.GcodeLayerSegments): ActiveLayerPlaybackCache {
+        val moveCount = layer.moveCount
+        if (moveCount <= 0) {
+            return ActiveLayerPlaybackCache(
+                layerIndex = layer.layerIndex,
+                moveCount = 0,
+                byTool = emptyMap(),
+                toolVertPrefix = emptyMap(),
+                travelBuffer = null,
+                travelVertPrefix = IntArray(1)
+            )
+        }
+        val toolCounts = linkedMapOf<Int, Int>()
+        var travelCount = 0
+        for (m in 0 until moveCount) {
+            val meta = layer.orderedMoveMeta[m]
+            if (meta >= 0) {
+                toolCounts[meta] = (toolCounts[meta] ?: 0) + 1
+            } else {
+                travelCount++
+            }
+        }
+        val h = layer.layerHeight.coerceIn(0.08f, 0.35f)
+        val toolArrays = toolCounts.mapValues { (_, cnt) -> FloatArray(cnt * 108) }
+        val toolOut = toolCounts.keys.associateWith { 0 }.toMutableMap()
+        val toolPrefix = toolCounts.keys.associateWith { IntArray(moveCount + 1) }
+
+        val travelArray = FloatArray(travelCount * 6)
+        var travelOut = 0
+        val travelPrefix = IntArray(moveCount + 1)
+
+        for (m in 0 until moveCount) {
+            val meta = layer.orderedMoveMeta[m]
+            val base = m * 6
+            val x1 = layer.orderedMoves[base]
+            val y1 = layer.orderedMoves[base + 1]
+            val z1 = layer.orderedMoves[base + 2]
+            val x2 = layer.orderedMoves[base + 3]
+            val y2 = layer.orderedMoves[base + 4]
+            val z2 = layer.orderedMoves[base + 5]
+            if (meta >= 0) {
+                val arr = toolArrays[meta]
+                if (arr != null) {
+                    val prev = toolOut[meta] ?: 0
+                    toolOut[meta] = emitBeadSegment(arr, prev, x1, y1, z1, x2, y2, z2, h)
+                }
+            } else {
+                travelArray[travelOut++] = x1; travelArray[travelOut++] = y1; travelArray[travelOut++] = z1
+                travelArray[travelOut++] = x2; travelArray[travelOut++] = y2; travelArray[travelOut++] = z2
+            }
+            for ((tool, prefArr) in toolPrefix) {
+                prefArr[m + 1] = (toolOut[tool] ?: 0) / 6
+            }
+            travelPrefix[m + 1] = travelOut / 3
+        }
+
+        val byTool = buildMap {
+            for ((tool, arr) in toolArrays) {
+                val out = toolOut[tool] ?: 0
+                if (out > 0) {
+                    val buf = ByteBuffer.allocateDirect(out * 4)
+                        .order(ByteOrder.nativeOrder())
+                        .asFloatBuffer()
+                        .apply { put(arr, 0, out); position(0) }
+                    put(tool, GpuBeadMesh(buf, out / 6))
+                }
+            }
+        }
+        val travelBuf = if (travelOut > 0) toFloatBuffer(travelArray.copyOf(travelOut)) else null
+        return ActiveLayerPlaybackCache(
+            layerIndex = layer.layerIndex,
+            moveCount = moveCount,
+            byTool = byTool,
+            toolVertPrefix = toolPrefix,
+            travelBuffer = travelBuf,
+            travelVertPrefix = travelPrefix
+        )
     }
 
     /**
@@ -467,91 +680,16 @@ private class BuildPlateRenderer : GLSurfaceView.Renderer {
             return GpuBeadMesh(toFloatBuffer(FloatArray(0)), 0)
         }
         val h = layerHeight.coerceIn(0.08f, 0.35f)
-        val hwTop = 0.15f
-        val hwBot = 0.22f
         val verts = FloatArray(segCount * 108)
         var out = 0
-
-        fun emitVert(x: Float, y: Float, z: Float, nx: Float, ny: Float, nz: Float) {
-            verts[out++] = x
-            verts[out++] = y
-            verts[out++] = z
-            verts[out++] = nx
-            verts[out++] = ny
-            verts[out++] = nz
-        }
-
-        fun emitQuad(
-            x1: Float, y1: Float, z1: Float,
-            x2: Float, y2: Float, z2: Float,
-            x3: Float, y3: Float, z3: Float,
-            x4: Float, y4: Float, z4: Float,
-            nx: Float, ny: Float, nz: Float
-        ) {
-            emitVert(x1, y1, z1, nx, ny, nz)
-            emitVert(x2, y2, z2, nx, ny, nz)
-            emitVert(x3, y3, z3, nx, ny, nz)
-            emitVert(x1, y1, z1, nx, ny, nz)
-            emitVert(x3, y3, z3, nx, ny, nz)
-            emitVert(x4, y4, z4, nx, ny, nz)
-        }
-
         for (i in 0 until segCount) {
             val base = i * 6
-            val x1 = segments[base]
-            val y1 = segments[base + 1]
-            val z1 = segments[base + 2]
-            val x2 = segments[base + 3]
-            val y2 = segments[base + 4]
-            val z2 = segments[base + 5]
-
-            val dx = x2 - x1
-            val dy = y2 - y1
-            val len = sqrt(dx * dx + dy * dy)
-            if (len < 1e-4f) continue
-
-            val px = -dy / len
-            val py = dx / len
-
-            val zTop1 = z1
-            val zTop2 = z2
-            val zBot1 = (z1 - h).coerceAtLeast(0f)
-            val zBot2 = (z2 - h).coerceAtLeast(0f)
-
-            val tl1x = x1 + px * hwTop; val tl1y = y1 + py * hwTop
-            val tr1x = x1 - px * hwTop; val tr1y = y1 - py * hwTop
-            val tl2x = x2 + px * hwTop; val tl2y = y2 + py * hwTop
-            val tr2x = x2 - px * hwTop; val tr2y = y2 - py * hwTop
-
-            val bl1x = x1 + px * hwBot; val bl1y = y1 + py * hwBot
-            val br1x = x1 - px * hwBot; val br1y = y1 - py * hwBot
-            val bl2x = x2 + px * hwBot; val bl2y = y2 + py * hwBot
-            val br2x = x2 - px * hwBot; val br2y = y2 - py * hwBot
-
-            // Top face
-            emitQuad(
-                tl1x, tl1y, zTop1,
-                tr1x, tr1y, zTop1,
-                tr2x, tr2y, zTop2,
-                tl2x, tl2y, zTop2,
-                0f, 0f, 1f
-            )
-            // Left beveled side
-            val lnx = px * 0.89f; val lny = py * 0.89f
-            emitQuad(
-                bl1x, bl1y, zBot1,
-                tl1x, tl1y, zTop1,
-                tl2x, tl2y, zTop2,
-                bl2x, bl2y, zBot2,
-                lnx, lny, 0.45f
-            )
-            // Right beveled side
-            emitQuad(
-                tr1x, tr1y, zTop1,
-                br1x, br1y, zBot1,
-                br2x, br2y, zBot2,
-                tr2x, tr2y, zTop2,
-                -lnx, -lny, 0.45f
+            out = emitBeadSegment(
+                verts = verts,
+                startOut = out,
+                x1 = segments[base], y1 = segments[base + 1], z1 = segments[base + 2],
+                x2 = segments[base + 3], y2 = segments[base + 4], z2 = segments[base + 5],
+                h = h
             )
         }
 
@@ -563,6 +701,159 @@ private class BuildPlateRenderer : GLSurfaceView.Renderer {
                 position(0)
             }
         return GpuBeadMesh(buffer = buffer, vertexCount = out / 6)
+    }
+
+    private fun emitBeadSegment(
+        verts: FloatArray,
+        startOut: Int,
+        x1: Float, y1: Float, z1: Float,
+        x2: Float, y2: Float, z2: Float,
+        h: Float,
+        hwTop: Float = 0.15f,
+        hwBot: Float = 0.22f
+    ): Int {
+        val dx = x2 - x1
+        val dy = y2 - y1
+        val len = sqrt(dx * dx + dy * dy)
+        if (len < 1e-4f) return startOut
+
+        var out = startOut
+        fun emitVert(x: Float, y: Float, z: Float, nx: Float, ny: Float, nz: Float) {
+            verts[out++] = x; verts[out++] = y; verts[out++] = z
+            verts[out++] = nx; verts[out++] = ny; verts[out++] = nz
+        }
+
+        fun emitQuad(
+            ax: Float, ay: Float, az: Float,
+            bx: Float, by: Float, bz: Float,
+            cx: Float, cy: Float, cz: Float,
+            ex: Float, ey: Float, ez: Float,
+            nx: Float, ny: Float, nz: Float
+        ) {
+            emitVert(ax, ay, az, nx, ny, nz)
+            emitVert(bx, by, bz, nx, ny, nz)
+            emitVert(cx, cy, cz, nx, ny, nz)
+            emitVert(ax, ay, az, nx, ny, nz)
+            emitVert(cx, cy, cz, nx, ny, nz)
+            emitVert(ex, ey, ez, nx, ny, nz)
+        }
+
+        val px = -dy / len
+        val py = dx / len
+
+        val zTop1 = z1
+        val zTop2 = z2
+        val zBot1 = (z1 - h).coerceAtLeast(0f)
+        val zBot2 = (z2 - h).coerceAtLeast(0f)
+
+        val tl1x = x1 + px * hwTop; val tl1y = y1 + py * hwTop
+        val tr1x = x1 - px * hwTop; val tr1y = y1 - py * hwTop
+        val tl2x = x2 + px * hwTop; val tl2y = y2 + py * hwTop
+        val tr2x = x2 - px * hwTop; val tr2y = y2 - py * hwTop
+
+        val bl1x = x1 + px * hwBot; val bl1y = y1 + py * hwBot
+        val br1x = x1 - px * hwBot; val br1y = y1 - py * hwBot
+        val bl2x = x2 + px * hwBot; val bl2y = y2 + py * hwBot
+        val br2x = x2 - px * hwBot; val br2y = y2 - py * hwBot
+
+        emitQuad(tl1x, tl1y, zTop1, tr1x, tr1y, zTop1, tr2x, tr2y, zTop2, tl2x, tl2y, zTop2, 0f, 0f, 1f)
+        val lnx = px * 0.89f; val lny = py * 0.89f
+        emitQuad(bl1x, bl1y, zBot1, tl1x, tl1y, zTop1, tl2x, tl2y, zTop2, bl2x, bl2y, zBot2, lnx, lny, 0.45f)
+        emitQuad(tr1x, tr1y, zTop1, br1x, br1y, zBot1, br2x, br2y, zBot2, tr2x, tr2y, zTop2, -lnx, -lny, 0.45f)
+        return out
+    }
+
+    private fun buildNozzleGeometry() {
+        val sides = 12
+        val coneHeight = 3.6f
+        val coneRadius = 1.6f
+        val collarTop = 8.5f
+        val collarRadius = 2.5f
+
+        val tipVerts = FloatArray(sides * 9)
+        val tipNorms = FloatArray(sides * 9)
+        val collarVerts = FloatArray(sides * 36)
+        val collarNorms = FloatArray(sides * 36)
+        var tv = 0
+        var cv = 0
+
+        fun addTri(
+            vArr: FloatArray, nArr: FloatArray, start: Int,
+            x1: Float, y1: Float, z1: Float,
+            x2: Float, y2: Float, z2: Float,
+            x3: Float, y3: Float, z3: Float,
+            nx: Float, ny: Float, nz: Float
+        ): Int {
+            vArr[start] = x1; vArr[start + 1] = y1; vArr[start + 2] = z1
+            vArr[start + 3] = x2; vArr[start + 4] = y2; vArr[start + 5] = z2
+            vArr[start + 6] = x3; vArr[start + 7] = y3; vArr[start + 8] = z3
+            for (k in 0 until 3) {
+                nArr[start + k * 3] = nx
+                nArr[start + k * 3 + 1] = ny
+                nArr[start + k * 3 + 2] = nz
+            }
+            return start + 9
+        }
+
+        for (i in 0 until sides) {
+            val a1 = (2.0 * Math.PI * i) / sides
+            val a2 = (2.0 * Math.PI * (i + 1)) / sides
+            val c1 = cos(a1).toFloat(); val s1 = sin(a1).toFloat()
+            val c2 = cos(a2).toFloat(); val s2 = sin(a2).toFloat()
+            val midA = (a1 + a2) * 0.5
+            val mc = cos(midA).toFloat(); val ms = sin(midA).toFloat()
+
+            // Tip cone (apex at 0,0,0 -> flare out to z = coneHeight)
+            val ux = c2 * coneRadius; val uy = s2 * coneRadius
+            val vx = c1 * coneRadius; val vy = s1 * coneRadius
+            var nx = uy * coneHeight - coneHeight * vy
+            var ny = coneHeight * vx - ux * coneHeight
+            var nz = ux * vy - uy * vx
+            val nMag = sqrt(nx * nx + ny * ny + nz * nz).coerceAtLeast(1e-6f)
+            nx /= nMag; ny /= nMag; nz /= nMag
+            tv = addTri(
+                tipVerts, tipNorms, tv,
+                0f, 0f, 0f,
+                vx, vy, coneHeight,
+                ux, uy, coneHeight,
+                nx, ny, nz
+            )
+
+            // Collar cylinder wall + caps
+            val bx1 = c1 * collarRadius; val by1 = s1 * collarRadius
+            val bx2 = c2 * collarRadius; val by2 = s2 * collarRadius
+            cv = addTri(
+                collarVerts, collarNorms, cv,
+                bx1, by1, coneHeight,
+                bx2, by2, coneHeight,
+                bx2, by2, collarTop,
+                mc, ms, 0f
+            )
+            cv = addTri(
+                collarVerts, collarNorms, cv,
+                bx1, by1, coneHeight,
+                bx2, by2, collarTop,
+                bx1, by1, collarTop,
+                mc, ms, 0f
+            )
+            cv = addTri(
+                collarVerts, collarNorms, cv,
+                0f, 0f, collarTop,
+                bx1, by1, collarTop,
+                bx2, by2, collarTop,
+                0f, 0f, 1f
+            )
+            cv = addTri(
+                collarVerts, collarNorms, cv,
+                0f, 0f, coneHeight,
+                bx2, by2, coneHeight,
+                bx1, by1, coneHeight,
+                0f, 0f, -1f
+            )
+        }
+
+        nozzleTipMesh = GpuMesh(toFloatBuffer(tipVerts), toFloatBuffer(tipNorms), tv / 3, 0)
+        nozzleCollarMesh = GpuMesh(toFloatBuffer(collarVerts), toFloatBuffer(collarNorms), cv / 3, 0)
     }
 
     private fun buildGridGeometry() {
@@ -593,9 +884,35 @@ private class BuildPlateRenderer : GLSurfaceView.Renderer {
         val offsetX = -(raw.minX + raw.maxX) / 2f
         val offsetY = -(raw.minY + raw.maxY) / 2f
         val offsetZ = -(raw.minZ + raw.maxZ) / 2f
+        val perPartBudget = (200_000 / maxOf(1, parts.size)).coerceIn(25_000, 200_000)
 
         return parts.mapNotNull { part ->
-            loadStlToGpu(part.stlFile, part.toolhead, offsetX, offsetY, offsetZ)
+            loadStlToGpuSafely(part.stlFile, part.toolhead, offsetX, offsetY, offsetZ, perPartBudget)
+        }
+    }
+
+    private fun loadStlToGpuSafely(
+        file: File,
+        toolhead: Int,
+        ox: Float,
+        oy: Float,
+        oz: Float,
+        maxTriangles: Int
+    ): GpuMesh? {
+        return try {
+            loadStlToGpu(file, toolhead, ox, oy, oz, maxTriangles)
+        } catch (oom: OutOfMemoryError) {
+            Log.w("Forge3D", "OOM loading ${file.name} at $maxTriangles tris, retrying at lower detail", oom)
+            System.gc()
+            try {
+                loadStlToGpu(file, toolhead, ox, oy, oz, maxOf(10_000, maxTriangles / 4))
+            } catch (t: Throwable) {
+                Log.w("Forge3D", "Fallback GPU load failed for ${file.name}", t)
+                null
+            }
+        } catch (t: Throwable) {
+            Log.w("Forge3D", "Failed to load ${file.name} to GPU", t)
+            null
         }
     }
 
@@ -605,72 +922,137 @@ private class BuildPlateRenderer : GLSurfaceView.Renderer {
         ox: Float,
         oy: Float,
         oz: Float,
-        maxTriangles: Int = 600_000
+        maxTriangles: Int = 200_000
     ): GpuMesh? {
-        if (!file.exists()) return null
-        val len = file.length()
-        if (len >= 84) {
+        val summary = StlUtils.inspect(file)
+        if (summary.triangleCount <= 0) return null
+
+        val stride = StlUtils.computePreviewStride(summary.triangleCount, maxTriangles)
+        val kept = ((summary.triangleCount + stride - 1) / stride).coerceAtLeast(1)
+
+        val vertexBuf = ByteBuffer.allocateDirect(kept * 9 * 4)
+            .order(ByteOrder.nativeOrder())
+            .asFloatBuffer()
+        val normalBuf = ByteBuffer.allocateDirect(kept * 9 * 4)
+            .order(ByteOrder.nativeOrder())
+            .asFloatBuffer()
+
+        var validSeen = 0
+        var emittedTris = 0
+
+        fun pushTriangle(
+            ax: Float, ay: Float, az: Float,
+            bx: Float, by: Float, bz: Float,
+            cx: Float, cy: Float, cz: Float
+        ) {
+            if (!ax.isFinite() || !ay.isFinite() || !az.isFinite() ||
+                !bx.isFinite() || !by.isFinite() || !bz.isFinite() ||
+                !cx.isFinite() || !cy.isFinite() || !cz.isFinite()
+            ) {
+                return
+            }
+            if ((validSeen++ % stride) != 0 || emittedTris >= kept) return
+
+            val x1 = ax + ox; val y1 = ay + oy; val z1 = az + oz
+            val x2 = bx + ox; val y2 = by + oy; val z2 = bz + oz
+            val x3 = cx + ox; val y3 = cy + oy; val z3 = cz + oz
+
+            val ux = x2 - x1; val uy = y2 - y1; val uz = z2 - z1
+            val vx = x3 - x1; val vy = y3 - y1; val vz = z3 - z1
+            var fnx = uy * vz - uz * vy
+            var fny = uz * vx - ux * vz
+            var fnz = ux * vy - uy * vx
+            val mag = sqrt(fnx * fnx + fny * fny + fnz * fnz)
+            if (mag > 1e-7f) {
+                fnx /= mag; fny /= mag; fnz /= mag
+            } else {
+                fnx = 0f; fny = 0f; fnz = 1f
+            }
+
+            vertexBuf.put(x1); vertexBuf.put(y1); vertexBuf.put(z1)
+            vertexBuf.put(x2); vertexBuf.put(y2); vertexBuf.put(z2)
+            vertexBuf.put(x3); vertexBuf.put(y3); vertexBuf.put(z3)
+            for (k in 0 until 3) {
+                normalBuf.put(fnx); normalBuf.put(fny); normalBuf.put(fnz)
+            }
+            emittedTris++
+        }
+
+        if (summary.isBinary) {
+            val len = file.length()
             val header = ByteArray(84)
-            FileInputStream(file).use { it.read(header) }
-            val triCount = ByteBuffer.wrap(header, 80, 4).order(ByteOrder.LITTLE_ENDIAN).int
-            if (triCount > 0 && 84L + triCount.toLong() * 50L == len) {
-                val stride = maxOf(1, triCount / maxTriangles)
-                val kept = (triCount + stride - 1) / stride
-                val verts = FloatArray(kept * 9)
-                val norms = FloatArray(kept * 9)
-                val triBuf = ByteArray(50)
-                val bb = ByteBuffer.wrap(triBuf).order(ByteOrder.LITTLE_ENDIAN)
-                var out = 0
+            FileInputStream(file).use { input ->
+                var read = 0
+                while (read < 84) {
+                    val r = input.read(header, read, 84 - read)
+                    if (r <= 0) break
+                    read += r
+                }
+            }
+            val rawHeaderCount = ByteBuffer.wrap(header, 80, 4).order(ByteOrder.LITTLE_ENDIAN).int.toLong() and 0xFFFFFFFFL
+            val availTris = ((len - 84L) / 50L).coerceAtLeast(0L)
+            val recordCount = minOf(rawHeaderCount, availTris).toInt()
+            val triBuf = ByteArray(50)
+            val bb = ByteBuffer.wrap(triBuf).order(ByteOrder.LITTLE_ENDIAN)
 
-                BufferedInputStream(FileInputStream(file), 64 * 1024).use { input ->
-                    input.skip(84)
-                    for (i in 0 until triCount) {
-                        var readTotal = 0
-                        while (readTotal < 50) {
-                            val r = input.read(triBuf, readTotal, 50 - readTotal)
-                            if (r <= 0) break
-                            readTotal += r
-                        }
-                        if (readTotal == 50 && i % stride == 0 && out + 9 <= verts.size) {
-                            val x1 = bb.getFloat(12) + ox; val y1 = bb.getFloat(16) + oy; val z1 = bb.getFloat(20) + oz
-                            val x2 = bb.getFloat(24) + ox; val y2 = bb.getFloat(28) + oy; val z2 = bb.getFloat(32) + oz
-                            val x3 = bb.getFloat(36) + ox; val y3 = bb.getFloat(40) + oy; val z3 = bb.getFloat(44) + oz
-
-                            // Always compute crisp, unit-length geometric face normal
-                            val ux = x2 - x1; val uy = y2 - y1; val uz = z2 - z1
-                            val vx = x3 - x1; val vy = y3 - y1; val vz = z3 - z1
-                            var fnx = uy * vz - uz * vy
-                            var fny = uz * vx - ux * vz
-                            var fnz = ux * vy - uy * vx
-                            val mag = sqrt(fnx * fnx + fny * fny + fnz * fnz)
-                            if (mag > 1e-7f) {
-                                fnx /= mag; fny /= mag; fnz /= mag
-                            } else {
-                                fnx = 0f; fny = 0f; fnz = 1f
+            BufferedInputStream(FileInputStream(file), 64 * 1024).use { input ->
+                StlUtils.skipFully(input, 84L)
+                for (i in 0 until recordCount) {
+                    var readTotal = 0
+                    while (readTotal < 50) {
+                        val r = input.read(triBuf, readTotal, 50 - readTotal)
+                        if (r <= 0) break
+                        readTotal += r
+                    }
+                    if (readTotal == 50) {
+                        pushTriangle(
+                            bb.getFloat(12), bb.getFloat(16), bb.getFloat(20),
+                            bb.getFloat(24), bb.getFloat(28), bb.getFloat(32),
+                            bb.getFloat(36), bb.getFloat(40), bb.getFloat(44)
+                        )
+                    }
+                }
+            }
+        } else {
+            val tri = FloatArray(9)
+            var tIdx = 0
+            val wsRe = Regex("\\s+")
+            file.bufferedReader().useLines { lines ->
+                for (raw in lines) {
+                    if (raw.length > 4096 || raw.indexOf('\u0000') >= 0) break
+                    val line = raw.trim()
+                    if (line.startsWith("vertex", ignoreCase = true) && line.length > 6 && line[6].isWhitespace()) {
+                        val parts = line.split(wsRe)
+                        if (parts.size >= 4) {
+                            val x = parts[1].toFloatOrNull() ?: continue
+                            val y = parts[2].toFloatOrNull() ?: continue
+                            val z = parts[3].toFloatOrNull() ?: continue
+                            tri[tIdx++] = x
+                            tri[tIdx++] = y
+                            tri[tIdx++] = z
+                            if (tIdx == 9) {
+                                pushTriangle(
+                                    tri[0], tri[1], tri[2],
+                                    tri[3], tri[4], tri[5],
+                                    tri[6], tri[7], tri[8]
+                                )
+                                tIdx = 0
                             }
-
-                            verts[out] = x1; verts[out + 1] = y1; verts[out + 2] = z1
-                            verts[out + 3] = x2; verts[out + 4] = y2; verts[out + 5] = z2
-                            verts[out + 6] = x3; verts[out + 7] = y3; verts[out + 8] = z3
-
-                            for (k in 0 until 3) {
-                                norms[out + k * 3] = fnx
-                                norms[out + k * 3 + 1] = fny
-                                norms[out + k * 3 + 2] = fnz
-                            }
-                            out += 9
                         }
                     }
                 }
-                return GpuMesh(
-                    vertexBuffer = toFloatBuffer(verts),
-                    normalBuffer = toFloatBuffer(norms),
-                    vertexCount = out / 3,
-                    toolhead = toolhead
-                )
             }
         }
-        return null
+
+        if (emittedTris <= 0) return null
+        vertexBuf.position(0)
+        normalBuf.position(0)
+        return GpuMesh(
+            vertexBuffer = vertexBuf,
+            normalBuffer = normalBuf,
+            vertexCount = emittedTris * 3,
+            toolhead = toolhead
+        )
     }
 
     private fun toFloatBuffer(arr: FloatArray): FloatBuffer =

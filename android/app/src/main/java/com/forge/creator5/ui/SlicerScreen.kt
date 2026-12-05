@@ -28,6 +28,8 @@ import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.Layers
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Print
 import androidx.compose.material.icons.filled.Save
 import androidx.compose.material3.AlertDialog
@@ -93,6 +95,10 @@ fun SlicerScreen(
     onPrimeTowerChange: (Boolean) -> Unit,
     onViewportModeChange: (ViewportMode) -> Unit,
     onMaxVisibleLayerChange: (Int) -> Unit,
+    onShowTravelMovesChange: (Boolean) -> Unit,
+    onActiveLayerMoveChange: (Int) -> Unit,
+    onToggleLayerPlayback: () -> Unit,
+    onCyclePlaybackSpeed: () -> Unit,
     onRotateBy: (Float, Float, Float) -> Unit,
     onScaleChange: (Float) -> Unit,
     onOffsetXChange: (Float) -> Unit,
@@ -224,6 +230,10 @@ fun SlicerScreen(
                     slotColors = slotColors,
                     onViewportModeChange = onViewportModeChange,
                     onMaxVisibleLayerChange = onMaxVisibleLayerChange,
+                    onShowTravelMovesChange = onShowTravelMovesChange,
+                    onActiveLayerMoveChange = onActiveLayerMoveChange,
+                    onToggleLayerPlayback = onToggleLayerPlayback,
+                    onCyclePlaybackSpeed = onCyclePlaybackSpeed,
                     onClearAll = onClearAll,
                     onDuplicateGroup = onDuplicateGroup,
                     onAutoArrange = onAutoArrange
@@ -772,6 +782,10 @@ private fun Viewport3DCard(
     slotColors: List<Color>,
     onViewportModeChange: (ViewportMode) -> Unit,
     onMaxVisibleLayerChange: (Int) -> Unit,
+    onShowTravelMovesChange: (Boolean) -> Unit,
+    onActiveLayerMoveChange: (Int) -> Unit,
+    onToggleLayerPlayback: () -> Unit,
+    onCyclePlaybackSpeed: () -> Unit,
     onClearAll: () -> Unit,
     onDuplicateGroup: () -> Unit,
     onAutoArrange: () -> Unit
@@ -860,6 +874,8 @@ private fun Viewport3DCard(
                     mode = state.viewportMode,
                     gcodePreview = state.gcodePreview,
                     maxVisibleLayer = state.maxVisibleLayer,
+                    showTravelMoves = state.showTravelMoves,
+                    activeLayerMoveLimit = state.activeLayerMoveIndex,
                     bedWidthMm = machine.bedWidthMm.toFloat(),
                     bedDepthMm = machine.bedDepthMm.toFloat(),
                     modifier = Modifier.fillMaxSize()
@@ -938,6 +954,55 @@ private fun Viewport3DCard(
                         value = clamped.toFloat(),
                         onValueChange = { onMaxVisibleLayerChange(it.toInt()) },
                         valueRange = 0f..maxIdx.toFloat()
+                    )
+                }
+
+                val activeLayer = state.gcodePreview?.layers?.getOrNull(clamped)
+                val activeMoveCount = activeLayer?.moveCount ?: 0
+                if (activeMoveCount > 0) {
+                    val clampedMove = state.activeLayerMoveIndex.coerceIn(0, activeMoveCount)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            OutlinedButton(
+                                onClick = onToggleLayerPlayback,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)
+                            ) {
+                                Icon(
+                                    imageVector = if (state.isLayerPlaybackRunning) Icons.Default.Pause else Icons.Default.PlayArrow,
+                                    contentDescription = if (state.isLayerPlaybackRunning) "Pause toolhead" else "Play toolhead",
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text(if (state.isLayerPlaybackRunning) "Pause" else "Play", fontSize = 12.sp)
+                            }
+                            FilterChip(
+                                selected = false,
+                                onClick = onCyclePlaybackSpeed,
+                                label = { Text("${state.playbackSpeed}x", fontSize = 12.sp) }
+                            )
+                            FilterChip(
+                                selected = state.showTravelMoves,
+                                onClick = { onShowTravelMovesChange(!state.showTravelMoves) },
+                                label = { Text("Travel", fontSize = 12.sp) }
+                            )
+                        }
+                        Text(
+                            text = "Move $clampedMove / $activeMoveCount",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Slider(
+                        value = clampedMove.toFloat(),
+                        onValueChange = { onActiveLayerMoveChange(it.toInt()) },
+                        valueRange = 0f..activeMoveCount.toFloat()
                     )
                 }
             }

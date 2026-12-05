@@ -17,45 +17,101 @@ data class GcodeLayerSegments(
     val zHeight: Float,
     /** Interleaved [x1, y1, z1, x2, y2, z2, ...] per toolhead 0..N-1 */
     val segmentsByTool: Map<Int, FloatArray>,
-    val layerHeight: Float = 0.20f
-)
+    val layerHeight: Float = 0.20f,
+    /** Interleaved [x1, y1, z1, x2, y2, z2, ...] non-extrusion travel & Z-hop moves */
+    val travelSegments: FloatArray = FloatArray(0),
+    /** Interleaved [x1, y1, z1, x2, y2, z2, ...] extrusion and travel moves in execution order */
+    val orderedMoves: FloatArray = FloatArray(0),
+    /** One entry per move in [orderedMoves]: toolhead index (>= 0) or -1 for travel */
+    val orderedMoveMeta: IntArray = IntArray(0)
+) {
+    val moveCount: Int get() = orderedMoveMeta.size
+
+    /**
+     * Returns `[x, y, z, toolheadFloat]` for the nozzle tip at [moveLimit] (clamped to `0..moveCount`),
+     * or `null` when no ordered moves were captured.
+     */
+    fun nozzleTipAt(moveLimit: Int): FloatArray? {
+        if (moveCount == 0 || orderedMoves.size < 6) return null
+        if (moveLimit <= 0) {
+            val firstTool = (0 until moveCount).firstOrNull { orderedMoveMeta[it] >= 0 }
+                ?.let { orderedMoveMeta[it] } ?: 0
+            return floatArrayOf(orderedMoves[0], orderedMoves[1], orderedMoves[2], firstTool.toFloat())
+        }
+        val lastIdx = (moveLimit - 1).coerceIn(0, moveCount - 1)
+        val base = lastIdx * 6
+        var activeTool = 0
+        for (i in lastIdx downTo 0) {
+            val meta = orderedMoveMeta[i]
+            if (meta >= 0) {
+                activeTool = meta
+                break
+            }
+        }
+        return floatArrayOf(
+            orderedMoves[base + 3],
+            orderedMoves[base + 4],
+            orderedMoves[base + 5],
+            activeTool.toFloat()
+        )
+    }
+}
 
 data class GcodePreviewData(
     val layers: List<GcodeLayerSegments>,
-    val totalSegments: Int
+    val totalSegments: Int,
+    val totalTravelSegments: Int = 0
 )
 
 object GcodePreviewParser {
 
     /**
      * Parses a .gcode file (supporting M82/M83 extrusion and G0/G1/G2/G3 moves)
-     * into per-layer, per-toolhead 3D extrusion line segments.
+     * into per-layer, per-toolhead 3D extrusion line segments plus non-extrusion
+     * travel moves and ordered toolhead playback paths.
      *
-     * Preserves 100% of perimeter/wall moves and decimates only infill if a file
+     * Preserves 100% of perimeter/wall moves and decimates only infill/travel if a file
      * is very large so mobile OpenGL stays crisp and smooth.
      */
     fun parse(gcodeFile: File, maxTotalSegments: Int = 140_000): GcodePreviewData {
         var wallMoves = 0
         var infillMoves = 0
+        var travelMoves = 0
         var curType = ""
+        var seenExtrusion = false
+        var seenEndGcode = false
         gcodeFile.bufferedReader().useLines { lines ->
             for (raw in lines) {
                 val trimmed = raw.trim()
+                if (trimmed.startsWith(";end_gcode")) {
+                    seenEndGcode = true
+                    continue
+                }
+                if (seenEndGcode) continue
                 if (trimmed.startsWith(";TYPE:")) {
                     curType = trimmed.substringAfter(";TYPE:").trim()
                     continue
                 }
-                if ((trimmed.startsWith("G1 ") || trimmed.startsWith("G2 ") || trimmed.startsWith("G3 ")) &&
-                    trimmed.contains('E') &&
-                    curType != "Custom"
+                if (trimmed.startsWith("G0 ") || trimmed.startsWith("G1 ") ||
+                    trimmed.startsWith("G2 ") || trimmed.startsWith("G3 ")
                 ) {
-                    if (isWallOrFeaturePriority(curType)) wallMoves++ else infillMoves++
+                    val code = trimmed.substringBefore(';').trim()
+                    if (code.contains('E') && curType != "Custom" && !code.contains("E-")) {
+                        seenExtrusion = true
+                        if (isWallOrFeaturePriority(curType)) wallMoves++ else infillMoves++
+                    } else if (seenExtrusion && curType != "Custom" &&
+                        (code.contains('X') || code.contains('Y') || code.contains('Z'))
+                    ) {
+                        travelMoves++
+                    }
                 }
             }
         }
         val wallStride = if (wallMoves > maxTotalSegments) maxOf(1, wallMoves / maxTotalSegments) else 1
         val infillBudget = (maxTotalSegments - wallMoves / wallStride).coerceAtLeast(maxTotalSegments / 4)
         val infillStride = if (infillMoves > infillBudget) maxOf(1, infillMoves / infillBudget) else 1
+        val maxTravelSegments = maxOf(20_000, maxTotalSegments / 2)
+        val travelStride = if (travelMoves > maxTravelSegments) maxOf(1, travelMoves / maxTravelSegments) else 1
 
         var relativeExtrusion = false
         var currentTool = 0
@@ -64,6 +120,8 @@ object GcodePreviewParser {
         var curZ = 0f
         var curE = 0f
         var currentFeatureType = ""
+        var hasStartedExtruding = false
+        var inEndGcode = false
 
         var currentLayerZ = 0f
         var pendingLayerZ: Float? = null
@@ -78,10 +136,14 @@ object GcodePreviewParser {
 
         var wallCounter = 0
         var infillCounter = 0
+        var travelCounter = 0
         var keptSegments = 0
+        var keptTravelSegments = 0
 
         fun recordMove(layer: LayerBuilder, tool: Int, x1: Float, y1: Float, z1: Float, x2: Float, y2: Float, z2: Float) {
             layer.tools.getOrPut(tool) { FloatList() }.add6(x1, y1, z1, x2, y2, z2)
+            layer.orderedMoves.add6(x1, y1, z1, x2, y2, z2)
+            layer.orderedMeta.add(tool)
             keptSegments++
         }
 
@@ -91,6 +153,9 @@ object GcodePreviewParser {
                 if (line.isEmpty()) {
                     val trimmedRaw = raw.trim()
                     when {
+                        trimmedRaw.startsWith(";end_gcode") -> {
+                            inEndGcode = true
+                        }
                         trimmedRaw.startsWith(";TYPE:") -> {
                             currentFeatureType = trimmedRaw.substringAfter(";TYPE:").trim()
                         }
@@ -143,7 +208,8 @@ object GcodePreviewParser {
                         }
 
                         val movedOrArc = isArc || nx != curX || ny != curY
-                        if (isExtruding && movedOrArc && currentFeatureType != "Custom") {
+                        if (isExtruding && movedOrArc && currentFeatureType != "Custom" && !inEndGcode) {
+                            hasStartedExtruding = true
                             if (nz > currentLayerZ + 0.04f && layerBuilders.isNotEmpty() &&
                                 layerBuilders.last().hasSegments()
                             ) {
@@ -203,6 +269,19 @@ object GcodePreviewParser {
                                     }
                                 }
                             }
+                        } else if (!isExtruding && !inEndGcode && hasStartedExtruding && currentFeatureType != "Custom") {
+                            val dx = nx - curX
+                            val dy = ny - curY
+                            val dz = nz - curZ
+                            if (dx * dx + dy * dy + dz * dz > 1e-6f && (travelCounter++ % travelStride) == 0) {
+                                if (layerBuilders.isNotEmpty()) {
+                                    val layer = layerBuilders.last()
+                                    layer.travels.add6(curX, curY, curZ, nx, ny, nz)
+                                    layer.orderedMoves.add6(curX, curY, curZ, nx, ny, nz)
+                                    layer.orderedMeta.add(-1)
+                                    keptTravelSegments++
+                                }
+                            }
                         }
 
                         curX = nx
@@ -234,13 +313,20 @@ object GcodePreviewParser {
                         layerIndex = layers.size,
                         zHeight = builder.z,
                         segmentsByTool = map,
-                        layerHeight = lh
+                        layerHeight = lh,
+                        travelSegments = builder.travels.toFloatArray(),
+                        orderedMoves = builder.orderedMoves.toFloatArray(),
+                        orderedMoveMeta = builder.orderedMeta.toIntArray()
                     )
                 )
             }
         }
 
-        return GcodePreviewData(layers = layers, totalSegments = keptSegments)
+        return GcodePreviewData(
+            layers = layers,
+            totalSegments = keptSegments,
+            totalTravelSegments = keptTravelSegments
+        )
     }
 
     private fun isWallOrFeaturePriority(type: String): Boolean =
@@ -255,7 +341,10 @@ object GcodePreviewParser {
     private class LayerBuilder(
         var z: Float,
         var hasZFromExtrusion: Boolean,
-        val tools: MutableMap<Int, FloatList> = linkedMapOf()
+        val tools: MutableMap<Int, FloatList> = linkedMapOf(),
+        val travels: FloatList = FloatList(),
+        val orderedMoves: FloatList = FloatList(),
+        val orderedMeta: IntList = IntList()
     ) {
         fun hasSegments(): Boolean = tools.values.any { it.size > 0 }
     }
@@ -293,5 +382,20 @@ object GcodePreviewParser {
         }
 
         fun toFloatArray(): FloatArray = data.copyOf(size)
+    }
+
+    private class IntList(initialCapacity: Int = 128) {
+        private var data = IntArray(initialCapacity)
+        var size = 0
+            private set
+
+        fun add(v: Int) {
+            if (size >= data.size) {
+                data = data.copyOf(data.size * 2)
+            }
+            data[size++] = v
+        }
+
+        fun toIntArray(): IntArray = data.copyOf(size)
     }
 }

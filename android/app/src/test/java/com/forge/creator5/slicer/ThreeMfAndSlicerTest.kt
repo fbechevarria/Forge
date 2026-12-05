@@ -2,6 +2,7 @@ package com.forge.creator5.slicer
 
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -1254,6 +1255,141 @@ class ThreeMfAndSlicerTest {
             assertEquals(2f, shifted.maxY, 0.001f)
             assertEquals(2f, shifted.minZ, 0.001f)
             assertEquals(6f, shifted.maxZ, 0.001f)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun gcodePreviewParser_extractsTravelMovesAndOrderedToolheadPath() {
+        val sample = """
+            M83
+            T0
+            ; Initial travel before first extrusion must be ignored
+            G0 X10 Y10 Z0.2
+            ;LAYER_CHANGE
+            ;Z:0.20
+            ;TYPE:External perimeter
+            G1 X30 Y10 E1.0
+            ; Travel with Z-hop to another island (must be recorded)
+            G1 E-0.8 F1800
+            G0 Z0.6
+            G0 X50 Y50
+            G0 Z0.2
+            ; Second island extrusion on T1
+            T1
+            G1 X70 Y50 E1.0
+            ;end_gcode
+            G1 X150 Y150 E-1.2 F12000
+        """.trimIndent()
+
+        val tempFile = Files.createTempFile("forge_travel_preview_", ".gcode").toFile()
+        try {
+            tempFile.writeText(sample)
+            val preview = GcodePreviewParser.parse(tempFile)
+            assertEquals(1, preview.layers.size)
+            assertEquals(2, preview.totalSegments)
+            assertEquals(3, preview.totalTravelSegments)
+
+            val layer = preview.layers[0]
+            assertEquals(5, layer.moveCount)
+            assertArrayEquals(intArrayOf(0, -1, -1, -1, 1), layer.orderedMoveMeta)
+            assertEquals(3 * 6, layer.travelSegments.size)
+
+            // Move 0 starts at (10, 10, 0.2) with T0; move 2 ends after Z-hop at (50, 50, 0.6) keeping T0
+            val tipStart = layer.nozzleTipAt(0)!!
+            assertEquals(10f, tipStart[0], 0.001f)
+            assertEquals(10f, tipStart[1], 0.001f)
+            assertEquals(0.2f, tipStart[2], 0.001f)
+            assertEquals(0f, tipStart[3], 0.001f)
+
+            val tipMid = layer.nozzleTipAt(3)!!
+            assertEquals(50f, tipMid[0], 0.001f)
+            assertEquals(50f, tipMid[1], 0.001f)
+            assertEquals(0.6f, tipMid[2], 0.001f)
+            assertEquals(0f, tipMid[3], 0.001f)
+
+            val tipEnd = layer.nozzleTipAt(5)!!
+            assertEquals(70f, tipEnd[0], 0.001f)
+            assertEquals(50f, tipEnd[1], 0.001f)
+            assertEquals(0.2f, tipEnd[2], 0.001f)
+            assertEquals(1f, tipEnd[3], 0.001f)
+        } finally {
+            tempFile.delete()
+        }
+    }
+
+    @Test
+    fun stlUtils_computePreviewStride_strictlyCapsHighPolyMeshes() {
+        val triCount = 1_199_999
+        val budget = 200_000
+        val stride = StlUtils.computePreviewStride(triCount, budget)
+        assertEquals(6, stride)
+        val kept = (triCount + stride - 1) / stride
+        assertTrue("kept=$kept must stay <= $budget", kept <= budget)
+        assertEquals(1, StlUtils.computePreviewStride(50_000, budget))
+    }
+
+    @Test
+    fun stlUtils_inspect_handlesPaddedBinaryAsciiCorruptAndNaN() {
+        val dir = Files.createTempDirectory("forge_stl_harden_test").toFile()
+        try {
+            // 1. Padded binary STL (32 extra trailing footer bytes)
+            val paddedFile = File(dir, "padded.stl")
+            StlUtils.writeBinaryStl(
+                paddedFile,
+                "padded",
+                floatArrayOf(0f, 0f, 0f, 10f, 0f, 0f, 0f, 5f, 2f)
+            )
+            paddedFile.appendBytes(ByteArray(32) { 0x2A })
+            val paddedSummary = StlUtils.inspect(paddedFile)
+            assertTrue(paddedSummary.isBinary)
+            assertEquals(1, paddedSummary.triangleCount)
+            assertEquals(10f, paddedSummary.bounds.maxX, 0.001f)
+
+            // 2. ASCII STL with tabs and spaces
+            val asciiFile = File(dir, "ascii.stl")
+            asciiFile.writeText(
+                """
+                solid sample
+                  facet normal 0 0 1
+                    outer loop
+                      vertex${'\t'}1.0  2.0  0.0
+                      vertex 11.0 2.0 0.0
+                      vertex 1.0 7.0 4.0
+                    endloop
+                  endfacet
+                endsolid sample
+                """.trimIndent()
+            )
+            val asciiSummary = StlUtils.inspect(asciiFile)
+            assertFalse(asciiSummary.isBinary)
+            assertEquals(1, asciiSummary.triangleCount)
+            assertEquals(1f, asciiSummary.bounds.minX, 0.001f)
+            assertEquals(11f, asciiSummary.bounds.maxX, 0.001f)
+            assertEquals(4f, asciiSummary.bounds.maxZ, 0.001f)
+
+            // 3. Binary STL containing one finite triangle + one NaN triangle
+            val nanFile = File(dir, "nan.stl")
+            StlUtils.writeBinaryStl(
+                nanFile,
+                "nan_test",
+                floatArrayOf(
+                    0f, 0f, 0f, 8f, 0f, 0f, 0f, 4f, 3f,
+                    Float.NaN, 1f, 2f, 3f, 4f, 5f, 6f, 7f, 8f
+                )
+            )
+            val nanSummary = StlUtils.inspect(nanFile)
+            assertTrue(nanSummary.isBinary)
+            assertEquals(1, nanSummary.triangleCount)
+            assertTrue(nanSummary.bounds.maxX.isFinite())
+            assertEquals(8f, nanSummary.bounds.maxX, 0.001f)
+
+            // 4. ZIP / corrupt binary bytes renamed .stl must return 0 cleanly
+            val corruptZipStl = File(dir, "corrupt_zip.stl")
+            corruptZipStl.writeBytes(byteArrayOf(0x50, 0x4B, 0x03, 0x04) + ByteArray(200) { 0x11 })
+            val corruptSummary = StlUtils.inspect(corruptZipStl)
+            assertEquals(0, corruptSummary.triangleCount)
         } finally {
             dir.deleteRecursively()
         }

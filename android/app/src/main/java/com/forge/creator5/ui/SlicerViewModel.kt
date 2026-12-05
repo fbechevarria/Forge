@@ -30,6 +30,7 @@ import com.forge.creator5.slicer.SupportStructure
 import com.forge.creator5.slicer.ThreeMfImporter
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -60,6 +61,10 @@ data class SlicerUiState(
     val gcodePreview: GcodePreviewData? = null,
     val viewportMode: ViewportMode = ViewportMode.MODEL_3D,
     val maxVisibleLayer: Int = 0,
+    val showTravelMoves: Boolean = true,
+    val activeLayerMoveIndex: Int = Int.MAX_VALUE,
+    val isLayerPlaybackRunning: Boolean = false,
+    val playbackSpeed: Int = 1,
     val selectedGroupId: String? = null,
     val isArranging: Boolean = false,
     val slicedLibraryVersion: Int = 0,
@@ -86,6 +91,7 @@ class SlicerViewModel(application: Application) : AndroidViewModel(application) 
     )
 
     private var sliceJob: Job? = null
+    private var playbackJob: Job? = null
     private var source3mfFile: File? = null
     private var source3mfEligibleForNative: Boolean = false
     private var currentSourceModel: SourceModelRef? = null
@@ -148,6 +154,7 @@ class SlicerViewModel(application: Application) : AndroidViewModel(application) 
                 if (clampedTool == p.toolhead) p else p.copy(toolhead = clampedTool)
             }
             val clampedSupportTool = state.supportToolhead?.coerceIn(0, maxToolIdx)
+            if (changed) playbackJob?.cancel()
             state.copy(
                 selectedMachineProfile = machine,
                 parts = remappedParts,
@@ -155,6 +162,8 @@ class SlicerViewModel(application: Application) : AndroidViewModel(application) 
                 sliceResult = if (changed) null else state.sliceResult,
                 gcodePreview = if (changed) null else state.gcodePreview,
                 viewportMode = if (changed) ViewportMode.MODEL_3D else state.viewportMode,
+                isLayerPlaybackRunning = if (changed) false else state.isLayerPlaybackRunning,
+                activeLayerMoveIndex = if (changed) Int.MAX_VALUE else state.activeLayerMoveIndex,
                 saveStatusMessage = if (changed) null else state.saveStatusMessage
             )
         }
@@ -236,8 +245,93 @@ class SlicerViewModel(application: Application) : AndroidViewModel(application) 
     fun setSupportToolhead(t: Int?) = _uiState.update { it.copy(supportToolhead = t, sliceResult = null, saveStatusMessage = null) }
     fun setAdhesion(a: AdhesionMode) = updateActivePrintProfile { it.copy(adhesion = a) }
     fun setPrimeTowerEnabled(enabled: Boolean) = updateActivePrintProfile { it.copy(primeTowerEnabled = enabled) }
-    fun setViewportMode(mode: ViewportMode) = _uiState.update { it.copy(viewportMode = mode) }
-    fun setMaxVisibleLayer(layer: Int) = _uiState.update { it.copy(maxVisibleLayer = layer.coerceAtLeast(0)) }
+    fun setViewportMode(mode: ViewportMode) {
+        if (mode != ViewportMode.SLICED_LAYERS) {
+            playbackJob?.cancel()
+            _uiState.update { it.copy(viewportMode = mode, isLayerPlaybackRunning = false) }
+        } else {
+            _uiState.update { it.copy(viewportMode = mode) }
+        }
+    }
+
+    fun setMaxVisibleLayer(layer: Int) {
+        playbackJob?.cancel()
+        _uiState.update {
+            it.copy(
+                maxVisibleLayer = layer.coerceAtLeast(0),
+                activeLayerMoveIndex = Int.MAX_VALUE,
+                isLayerPlaybackRunning = false
+            )
+        }
+    }
+
+    fun setShowTravelMoves(show: Boolean) {
+        _uiState.update { it.copy(showTravelMoves = show) }
+    }
+
+    fun setActiveLayerMoveIndex(moveIndex: Int) {
+        playbackJob?.cancel()
+        _uiState.update {
+            it.copy(
+                activeLayerMoveIndex = moveIndex.coerceAtLeast(0),
+                isLayerPlaybackRunning = false
+            )
+        }
+    }
+
+    fun cyclePlaybackSpeed() {
+        _uiState.update { s ->
+            val next = when (s.playbackSpeed) {
+                1 -> 2
+                2 -> 4
+                else -> 1
+            }
+            s.copy(playbackSpeed = next)
+        }
+    }
+
+    fun toggleLayerPlayback() {
+        val snap = _uiState.value
+        if (snap.isLayerPlaybackRunning) {
+            playbackJob?.cancel()
+            _uiState.update { it.copy(isLayerPlaybackRunning = false) }
+            return
+        }
+        val layers = snap.gcodePreview?.layers.orEmpty()
+        if (layers.isEmpty()) return
+        val activeLayer = layers.getOrNull(snap.maxVisibleLayer.coerceIn(0, layers.lastIndex)) ?: return
+        val totalMoves = activeLayer.moveCount
+        if (totalMoves <= 0) return
+
+        val startAt = if (snap.activeLayerMoveIndex >= totalMoves) 0 else snap.activeLayerMoveIndex
+        playbackJob?.cancel()
+        _uiState.update {
+            it.copy(
+                activeLayerMoveIndex = startAt,
+                isLayerPlaybackRunning = true
+            )
+        }
+        playbackJob = viewModelScope.launch {
+            while (true) {
+                delay(33L)
+                val cur = _uiState.value
+                if (!cur.isLayerPlaybackRunning) break
+                val step = maxOf(1, (totalMoves * cur.playbackSpeed) / 120)
+                val next = cur.activeLayerMoveIndex + step
+                if (next >= totalMoves) {
+                    _uiState.update {
+                        it.copy(
+                            activeLayerMoveIndex = totalMoves,
+                            isLayerPlaybackRunning = false
+                        )
+                    }
+                    break
+                } else {
+                    _uiState.update { it.copy(activeLayerMoveIndex = next) }
+                }
+            }
+        }
+    }
 
     fun rotateBy(dx: Float = 0f, dy: Float = 0f, dz: Float = 0f) {
         _uiState.update { s ->
@@ -321,6 +415,7 @@ class SlicerViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun clearParts() {
+        playbackJob?.cancel()
         source3mfFile = null
         source3mfEligibleForNative = false
         currentSourceModel = null
@@ -335,6 +430,8 @@ class SlicerViewModel(application: Application) : AndroidViewModel(application) 
                 gcodePreview = null,
                 viewportMode = ViewportMode.MODEL_3D,
                 maxVisibleLayer = 0,
+                activeLayerMoveIndex = Int.MAX_VALUE,
+                isLayerPlaybackRunning = false,
                 errorMessage = null
             )
         }
@@ -540,6 +637,7 @@ class SlicerViewModel(application: Application) : AndroidViewModel(application) 
     fun importModelUri(uri: Uri) {
         val resolver = getApplication<Application>().contentResolver
         val fileName = queryDisplayName(uri) ?: "model.stl"
+        val safeFileName = fileName.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "model.stl" }
 
         viewModelScope.launch {
             _uiState.update { it.copy(isImporting = true, errorMessage = null, sliceResult = null, saveStatusMessage = null) }
@@ -547,34 +645,47 @@ class SlicerViewModel(application: Application) : AndroidViewModel(application) 
             var candidate3mf: File? = null
             val imported = withContext(Dispatchers.IO) {
                 runCatching {
-                    val lower = fileName.lowercase()
-                    if (lower.endsWith(".3mf")) {
-                        val batchDir = File(workspaceDir, "3mf_${System.currentTimeMillis()}").apply { mkdirs() }
-                        val saved3mf = File(workspaceDir, "source_${System.currentTimeMillis()}.3mf")
-                        resolver.openInputStream(uri)?.use { stream ->
-                            saved3mf.outputStream().use { stream.copyTo(it, 64 * 1024) }
-                        } ?: error("Unable to open .3mf stream")
-                        candidate3mf = saved3mf
-                        val groupId = UUID.randomUUID().toString()
-                        ThreeMfImporter.import3mf(saved3mf, batchDir).map { it.copy(groupId = groupId) }
-                    } else {
-                        val outFile = File(workspaceDir, "${System.currentTimeMillis()}_$fileName")
-                        resolver.openInputStream(uri)?.use { input ->
-                            outFile.outputStream().use { input.copyTo(it) }
-                        } ?: error("Unable to open .stl stream")
-                        val summary = StlUtils.inspect(outFile)
-                        val toolCount = _uiState.value.selectedMachineProfile.toolheadCount.coerceAtLeast(1)
-                        val nextTool = _uiState.value.parts.size % toolCount
-                        listOf(
-                            MeshPart(
-                                id = UUID.randomUUID().toString(),
-                                name = fileName.substringBeforeLast('.'),
-                                stlFile = outFile,
-                                triangleCount = summary.triangleCount,
-                                bounds = summary.bounds,
-                                toolhead = nextTool
+                    val outFile = File(workspaceDir, "${System.currentTimeMillis()}_$safeFileName")
+                    resolver.openInputStream(uri)?.use { input ->
+                        outFile.outputStream().use { input.copyTo(it, 64 * 1024) }
+                    } ?: error("Unable to open model stream")
+
+                    val gid = UUID.randomUUID().toString()
+                    when (detectModelFileType(outFile)) {
+                        DetectedFileType.THREE_MF -> {
+                            val batchDir = File(workspaceDir, "3mf_${System.currentTimeMillis()}").apply { mkdirs() }
+                            candidate3mf = outFile
+                            ThreeMfImporter.import3mf(outFile, batchDir).map { it.copy(groupId = gid) }
+                        }
+                        DetectedFileType.STL -> {
+                            val summary = StlUtils.inspect(outFile)
+                            if (summary.triangleCount <= 0) {
+                                outFile.delete()
+                                error("No valid triangles found in $fileName (file may be empty or corrupted).")
+                            }
+                            val toolCount = _uiState.value.selectedMachineProfile.toolheadCount.coerceAtLeast(1)
+                            val nextTool = _uiState.value.parts.size % toolCount
+                            listOf(
+                                MeshPart(
+                                    id = UUID.randomUUID().toString(),
+                                    name = fileName.substringBeforeLast('.'),
+                                    stlFile = outFile,
+                                    triangleCount = summary.triangleCount,
+                                    bounds = summary.bounds,
+                                    toolhead = nextTool,
+                                    groupId = gid
+                                )
                             )
-                        )
+                        }
+                        DetectedFileType.ZIP -> {
+                            val extracted = extractZipParts(outFile)
+                            outFile.delete()
+                            extracted
+                        }
+                        DetectedFileType.UNKNOWN -> {
+                            outFile.delete()
+                            error("Unsupported file ($fileName). Choose a .3mf, .stl, or .zip model file.")
+                        }
                     }
                 }
             }
@@ -655,6 +766,9 @@ class SlicerViewModel(application: Application) : AndroidViewModel(application) 
                         }
                         DetectedFileType.STL -> {
                             val summary = StlUtils.inspect(file)
+                            if (summary.triangleCount <= 0) {
+                                error("No valid triangles found in ${file.name} (file may be empty or corrupted).")
+                            }
                             listOf(
                                 MeshPart(
                                     id = UUID.randomUUID().toString(),
@@ -666,47 +780,7 @@ class SlicerViewModel(application: Application) : AndroidViewModel(application) 
                                 )
                             )
                         }
-                        DetectedFileType.ZIP -> {
-                            val extractDir = File(workspaceDir, "zip_${System.currentTimeMillis()}").apply { mkdirs() }
-                            val extracted = mutableListOf<MeshPart>()
-                            var idx = 0
-                            ZipInputStream(file.inputStream()).use { zip ->
-                                while (true) {
-                                    val entry = zip.nextEntry ?: break
-                                    val entryName = File(entry.name).name
-                                    val entryLower = entryName.lowercase()
-                                    if (!entry.isDirectory && !entryName.startsWith("._")) {
-                                        if (entryLower.endsWith(".3mf")) {
-                                            val tmp3mf = File(extractDir, "nested_$idx.3mf")
-                                            tmp3mf.outputStream().use { zip.copyTo(it) }
-                                            val subDir = File(extractDir, "m3f_$idx")
-                                            val gid = UUID.randomUUID().toString()
-                                            tmp3mf.inputStream().use {
-                                                extracted += ThreeMfImporter.import3mf(it, subDir).map { p -> p.copy(groupId = gid) }
-                                            }
-                                            tmp3mf.delete()
-                                            idx++
-                                        } else if (entryLower.endsWith(".stl")) {
-                                            val outStl = File(extractDir, "${idx}_$entryName")
-                                            outStl.outputStream().use { zip.copyTo(it) }
-                                            val summary = StlUtils.inspect(outStl)
-                                            val toolCount = _uiState.value.selectedMachineProfile.toolheadCount.coerceAtLeast(1)
-                                            extracted += MeshPart(
-                                                id = UUID.randomUUID().toString(),
-                                                name = entryName.substringBeforeLast('.'),
-                                                stlFile = outStl,
-                                                triangleCount = summary.triangleCount,
-                                                bounds = summary.bounds,
-                                                toolhead = idx % toolCount
-                                            )
-                                            idx++
-                                        }
-                                    }
-                                    zip.closeEntry()
-                                }
-                            }
-                            extracted
-                        }
+                        DetectedFileType.ZIP -> extractZipParts(file)
                         DetectedFileType.UNKNOWN -> {
                             error("Unsupported file (${file.name}). Download a .3mf, .stl, or .zip model file.")
                         }
@@ -805,6 +879,7 @@ class SlicerViewModel(application: Application) : AndroidViewModel(application) 
         val hasRotOrScale = s.transform.rotX != 0f || s.transform.rotY != 0f ||
             s.transform.rotZ != 0f || s.transform.scalePercent != 100f
 
+        playbackJob?.cancel()
         sliceJob?.cancel()
         sliceJob = viewModelScope.launch {
             _uiState.update {
@@ -813,6 +888,8 @@ class SlicerViewModel(application: Application) : AndroidViewModel(application) 
                     sliceStage = "Preparing 3D model...",
                     sliceProgress = 0.02f,
                     sliceResult = null,
+                    isLayerPlaybackRunning = false,
+                    activeLayerMoveIndex = Int.MAX_VALUE,
                     saveStatusMessage = null,
                     errorMessage = null
                 )
@@ -919,7 +996,9 @@ class SlicerViewModel(application: Application) : AndroidViewModel(application) 
                         } else {
                             ViewportMode.MODEL_3D
                         },
-                        maxVisibleLayer = topLayer
+                        maxVisibleLayer = topLayer,
+                        activeLayerMoveIndex = Int.MAX_VALUE,
+                        isLayerPlaybackRunning = false
                     )
                 }
             }.onFailure { err ->
@@ -975,6 +1054,52 @@ class SlicerViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    private fun extractZipParts(file: File): List<MeshPart> {
+        val extractDir = File(workspaceDir, "zip_${System.currentTimeMillis()}").apply { mkdirs() }
+        val extracted = mutableListOf<MeshPart>()
+        var idx = 0
+        ZipInputStream(file.inputStream()).use { zip ->
+            while (true) {
+                val entry = zip.nextEntry ?: break
+                val entryName = File(entry.name).name.replace(Regex("[^A-Za-z0-9._-]"), "_")
+                val entryLower = entryName.lowercase()
+                if (!entry.isDirectory && !entryName.startsWith("._")) {
+                    if (entryLower.endsWith(".3mf")) {
+                        val tmp3mf = File(extractDir, "nested_$idx.3mf")
+                        tmp3mf.outputStream().use { zip.copyTo(it) }
+                        val subDir = File(extractDir, "m3f_$idx")
+                        val gid = UUID.randomUUID().toString()
+                        tmp3mf.inputStream().use {
+                            extracted += ThreeMfImporter.import3mf(it, subDir).map { p -> p.copy(groupId = gid) }
+                        }
+                        tmp3mf.delete()
+                        idx++
+                    } else if (entryLower.endsWith(".stl")) {
+                        val outStl = File(extractDir, "${idx}_$entryName")
+                        outStl.outputStream().use { zip.copyTo(it) }
+                        val summary = StlUtils.inspect(outStl)
+                        if (summary.triangleCount > 0) {
+                            val toolCount = _uiState.value.selectedMachineProfile.toolheadCount.coerceAtLeast(1)
+                            extracted += MeshPart(
+                                id = UUID.randomUUID().toString(),
+                                name = entryName.substringBeforeLast('.'),
+                                stlFile = outStl,
+                                triangleCount = summary.triangleCount,
+                                bounds = summary.bounds,
+                                toolhead = idx % toolCount
+                            )
+                            idx++
+                        } else {
+                            outStl.delete()
+                        }
+                    }
+                }
+                zip.closeEntry()
+            }
+        }
+        return extracted
+    }
+
     private enum class DetectedFileType { THREE_MF, STL, ZIP, UNKNOWN }
 
     /**
@@ -1011,19 +1136,8 @@ class SlicerViewModel(application: Application) : AndroidViewModel(application) 
             return if (hasModelXml) DetectedFileType.THREE_MF else DetectedFileType.ZIP
         }
 
-        // Check binary STL exact size match (84 + triCount * 50)
-        if (read >= 84) {
-            val triCount = java.nio.ByteBuffer.wrap(header, 80, 4)
-                .order(java.nio.ByteOrder.LITTLE_ENDIAN)
-                .int
-            if (triCount > 0 && 84L + triCount.toLong() * 50L == file.length()) {
-                return DetectedFileType.STL
-            }
-        }
-
-        // Check ASCII STL header ("solid ")
-        val headText = String(header, 0, minOf(read, 16), Charsets.US_ASCII).trimStart()
-        if (headText.startsWith("solid", ignoreCase = true)) {
+        // Fall back to hardened binary/ASCII STL inspection (handles padded binary STLs safely)
+        if (StlUtils.inspect(file).triangleCount > 0) {
             return DetectedFileType.STL
         }
 

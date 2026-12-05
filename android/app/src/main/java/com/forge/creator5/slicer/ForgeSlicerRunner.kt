@@ -599,12 +599,16 @@ class ForgeSlicerRunner(private val context: Context) {
             val summary = StlUtils.inspect(stlFile)
             val welder = VertexWelder(maxOf(256, summary.triangleCount / 2))
             if (summary.isBinary) {
-                val triCount = summary.triangleCount
+                val h = ByteArray(84)
+                FileInputStream(stlFile).use { it.read(h) }
+                val rawCount = ByteBuffer.wrap(h, 80, 4).order(ByteOrder.LITTLE_ENDIAN).int.toLong() and 0xFFFFFFFFL
+                val avail = ((stlFile.length() - 84L) / 50L).coerceAtLeast(0L)
+                val recordCount = minOf(rawCount, avail).toInt()
                 val triBuf = ByteArray(50)
                 val bb = ByteBuffer.wrap(triBuf).order(ByteOrder.LITTLE_ENDIAN)
                 BufferedInputStream(FileInputStream(stlFile), 64 * 1024).use { input ->
-                    input.skip(84)
-                    repeat(triCount) {
+                    StlUtils.skipFully(input, 84L)
+                    repeat(recordCount) {
                         var offset = 0
                         while (offset < 50) {
                             val r = input.read(triBuf, offset, 50 - offset)
@@ -612,11 +616,15 @@ class ForgeSlicerRunner(private val context: Context) {
                             offset += r
                         }
                         if (offset == 50) {
-                            welder.addTriangle(
-                                bb.getFloat(12), bb.getFloat(16), bb.getFloat(20),
-                                bb.getFloat(24), bb.getFloat(28), bb.getFloat(32),
-                                bb.getFloat(36), bb.getFloat(40), bb.getFloat(44)
-                            )
+                            val x1 = bb.getFloat(12); val y1 = bb.getFloat(16); val z1 = bb.getFloat(20)
+                            val x2 = bb.getFloat(24); val y2 = bb.getFloat(28); val z2 = bb.getFloat(32)
+                            val x3 = bb.getFloat(36); val y3 = bb.getFloat(40); val z3 = bb.getFloat(44)
+                            if (x1.isFinite() && y1.isFinite() && z1.isFinite() &&
+                                x2.isFinite() && y2.isFinite() && z2.isFinite() &&
+                                x3.isFinite() && y3.isFinite() && z3.isFinite()
+                            ) {
+                                welder.addTriangle(x1, y1, z1, x2, y2, z2, x3, y3, z3)
+                            }
                         }
                     }
                 }
@@ -627,13 +635,15 @@ class ForgeSlicerRunner(private val context: Context) {
             var tIdx = 0
             stlFile.bufferedReader().useLines { lines ->
                 for (raw in lines) {
+                    if (raw.length > 4096 || raw.indexOf('\u0000') >= 0) break
                     val line = raw.trim()
-                    if (line.startsWith("vertex ")) {
+                    if (line.startsWith("vertex", ignoreCase = true) && line.length > 6 && line[6].isWhitespace()) {
                         val parts = line.split(WS_RE)
                         if (parts.size >= 4) {
                             val x = parts[1].toFloatOrNull() ?: continue
                             val y = parts[2].toFloatOrNull() ?: continue
                             val z = parts[3].toFloatOrNull() ?: continue
+                            if (!x.isFinite() || !y.isFinite() || !z.isFinite()) continue
                             tri[tIdx++] = x
                             tri[tIdx++] = y
                             tri[tIdx++] = z
