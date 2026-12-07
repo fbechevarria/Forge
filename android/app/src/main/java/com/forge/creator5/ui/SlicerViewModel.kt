@@ -30,6 +30,7 @@ import com.forge.creator5.slicer.StlUtils
 import com.forge.creator5.slicer.SupportMode
 import com.forge.creator5.slicer.SupportStructure
 import com.forge.creator5.slicer.ThreeMfImporter
+import com.forge.creator5.slicer.VirtualColorMix
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -392,7 +393,36 @@ class SlicerViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { state ->
             val maxToolIdx = (state.selectedMachineProfile.toolheadCount - 1).coerceAtLeast(0)
             state.copy(
-                parts = state.parts.map { if (it.id == partId) it.copy(toolhead = toolhead.coerceIn(0, maxToolIdx)) else it },
+                parts = state.parts.map {
+                    if (it.id == partId) it.copy(toolhead = toolhead.coerceIn(0, maxToolIdx), virtualMix = null)
+                    else it
+                },
+                sliceResult = null,
+                saveStatusMessage = null
+            )
+        }
+    }
+
+    fun assignVirtualMix(partId: String, mix: VirtualColorMix?) {
+        manualToolheadEdits = true
+        _uiState.update { state ->
+            val maxToolIdx = (state.selectedMachineProfile.toolheadCount - 1).coerceAtLeast(0)
+            val normalized = mix?.let {
+                val p = it.primaryToolhead.coerceIn(0, maxToolIdx)
+                val s = it.secondaryToolhead.coerceIn(0, maxToolIdx)
+                if (p == s) null else it.copy(primaryToolhead = p, secondaryToolhead = s)
+            }
+            state.copy(
+                parts = state.parts.map {
+                    if (it.id == partId) {
+                        it.copy(
+                            toolhead = normalized?.primaryToolhead ?: it.toolhead,
+                            virtualMix = normalized
+                        )
+                    } else {
+                        it
+                    }
+                },
                 sliceResult = null,
                 saveStatusMessage = null
             )
@@ -1016,7 +1046,11 @@ class SlicerViewModel(application: Application) : AndroidViewModel(application) 
             result.onSuccess { sliceRes ->
                 _uiState.update { it.copy(sliceStage = "Analyzing G-code complexity...", sliceProgress = 0.99f) }
                 val sourceRef = currentSourceModel
-                val usedTools = s.parts.filterNot { it.isNegativePart }.map { it.toolhead }.distinct().sorted().ifEmpty { listOf(0) }
+                val usedTools = s.parts
+                    .flatMap { it.effectiveToolheads((toolCount - 1).coerceAtLeast(0)) }
+                    .distinct()
+                    .sorted()
+                    .ifEmpty { listOf(0) }
                 val usedColors = colors.filterKeys { it in usedTools }
                 val (preview, gcodeWarning) = withContext(Dispatchers.IO) {
                     val gcodeAnalysis = sliceRes.gcodeAnalysis

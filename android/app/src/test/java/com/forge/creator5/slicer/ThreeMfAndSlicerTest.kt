@@ -1484,5 +1484,54 @@ class ThreeMfAndSlicerTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun virtualColorMix_alternatesLayersAndInjectsToolchanges() {
+        val mix50 = VirtualColorMix(primaryToolhead = 0, secondaryToolhead = 3, primaryRatio = 0.5f)
+        assertEquals(listOf(0, 3, 0, 3, 0, 3), (0..5).map { mix50.pickToolheadForLayer(it) })
+
+        val mix25 = VirtualColorMix(primaryToolhead = 0, secondaryToolhead = 3, primaryRatio = 0.25f)
+        assertEquals(listOf(0, 3, 3, 3, 0, 3, 3, 3), (0..7).map { mix25.pickToolheadForLayer(it) })
+
+        val dir = Files.createTempDirectory("forge_virtual_mix").toFile()
+        try {
+            val gcode = File(dir, "mix.gcode")
+            gcode.writeText(
+                """
+                ;LAYER_CHANGE
+                ;Z:0.25
+                G1 X10 Y10 E0.5
+                ;LAYER_CHANGE
+                ;Z:0.45
+                G1 X20 Y20 E0.5
+                ;LAYER_CHANGE
+                ;Z:0.65
+                G1 X30 Y30 E0.5
+                ;end_gcode
+                M104 T0 S0
+                """.trimIndent()
+            )
+            val part = MeshPart(
+                id = "1",
+                name = "Cube",
+                stlFile = File(dir, "cube.stl"),
+                triangleCount = 12,
+                bounds = BoundingBox(0f, 0f, 0f, 20f, 20f, 20f),
+                toolhead = 0,
+                virtualMix = mix50
+            )
+            val cfg = SliceConfig(
+                parts = listOf(part),
+                machineProfile = BuiltInProfiles.CREATOR_5,
+                printProfile = BuiltInProfiles.STANDARD
+            )
+            ForgeSlicerRunner.applyVirtualColorMixToGcode(gcode, cfg)
+            val text = gcode.readText()
+            assertTrue(text.contains("T3"))
+            assertTrue(text.contains("T0"))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }
 

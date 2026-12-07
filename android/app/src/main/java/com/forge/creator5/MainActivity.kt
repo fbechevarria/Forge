@@ -190,6 +190,7 @@ class MainActivity : ComponentActivity() {
                                     onAutoArrange = slicerViewModel::autoArrange,
                                     onSelectGroup = slicerViewModel::selectGroup,
                                     onAssignToolhead = slicerViewModel::assignToolhead,
+                                    onAssignVirtualMix = slicerViewModel::assignVirtualMix,
                                     onRemovePart = slicerViewModel::removePart,
                                     onSelectMachineProfile = { id -> slicerViewModel.selectMachineProfile(id) },
                                     onSelectPrintProfile = slicerViewModel::selectPrintProfile,
@@ -215,7 +216,11 @@ class MainActivity : ComponentActivity() {
                                     onSlice = { slicerViewModel.startSlice(printerState.detail) },
                                     onCancelSlice = slicerViewModel::cancelSlice,
                                     onPrintGcode = { file ->
-                                        val usedTools = slicerState.parts.map { it.toolhead }.distinct().sorted()
+                                        val usedTools = slicerState.parts
+                                            .flatMap { it.effectiveToolheads() }
+                                            .distinct()
+                                            .sorted()
+                                            .ifEmpty { listOf(0) }
                                         val slots = printerState.detail?.matlStationInfo?.slotInfos.orEmpty()
                                         val mappings = usedTools.map { t ->
                                             val slot = slots.firstOrNull { it.slotId == t + 1 }

@@ -55,6 +55,7 @@ fun BuildPlate3DView(
     activeLayerMoveLimit: Int = Int.MAX_VALUE,
     bedWidthMm: Float = 256f,
     bedDepthMm: Float = 256f,
+    partPreviewColors: Map<String, Color> = emptyMap(),
     modifier: Modifier = Modifier
 ) {
     AndroidView(
@@ -66,6 +67,7 @@ fun BuildPlate3DView(
             view.updateScene(
                 parts = parts,
                 slotColors = slotColors,
+                partPreviewColors = partPreviewColors,
                 transform = transform,
                 mode = mode,
                 gcodePreview = gcodePreview,
@@ -162,6 +164,7 @@ private class ForgeGLSurfaceView(context: Context) : GLSurfaceView(context) {
     fun updateScene(
         parts: List<MeshPart>,
         slotColors: List<Color>,
+        partPreviewColors: Map<String, Color>,
         transform: PartTransform,
         mode: ViewportMode,
         gcodePreview: GcodePreviewData?,
@@ -175,6 +178,7 @@ private class ForgeGLSurfaceView(context: Context) : GLSurfaceView(context) {
             renderer.setScene(
                 parts = parts,
                 colors = slotColors,
+                newPartColors = partPreviewColors,
                 newTransform = transform,
                 newMode = mode,
                 gcodePreview = gcodePreview,
@@ -229,6 +233,7 @@ private class BuildPlateRenderer : GLSurfaceView.Renderer {
     private var showTravelMoves = true
     private var activeLayerMoveLimit = Int.MAX_VALUE
     private var slotColors: List<FloatArray> = defaultToolColors()
+    private var partColorOverrides: Map<String, FloatArray> = emptyMap()
     private var transform = PartTransform()
     private var combinedRawBounds: BoundingBox? = null
 
@@ -239,6 +244,7 @@ private class BuildPlateRenderer : GLSurfaceView.Renderer {
 
     private var gcodeRef: GcodePreviewData? = null
     private var gcodeDirty = false
+    private var gcodeCenter: FloatArray? = null
     private var gpuLayers: List<GpuLayer> = emptyList()
     private var activeLayerCache: ActiveLayerPlaybackCache? = null
 
@@ -248,6 +254,14 @@ private class BuildPlateRenderer : GLSurfaceView.Renderer {
 
     private var gridVboId = 0
     private var gridVertexCount = 0
+    private var rulerVboId = 0
+    private var rulerVertexCount = 0
+    private var axisXVboId = 0
+    private var axisXVertexCount = 0
+    private var axisYVboId = 0
+    private var axisYVertexCount = 0
+    private var axisZVboId = 0
+    private var axisZVertexCount = 0
 
     private var litProgram = 0
     private var flatProgram = 0
@@ -279,7 +293,8 @@ private class BuildPlateRenderer : GLSurfaceView.Renderer {
     private class GpuMesh(
         val vboId: Int,
         val vertexCount: Int,
-        var toolhead: Int
+        var toolhead: Int,
+        val partId: String = ""
     )
 
     /** Per-segment instance records [x1, y1, z1, x2, y2, z2] in GPU VBO (stride 24 bytes). */
@@ -319,6 +334,7 @@ private class BuildPlateRenderer : GLSurfaceView.Renderer {
     fun setScene(
         parts: List<MeshPart>,
         colors: List<Color>,
+        newPartColors: Map<String, Color>,
         newTransform: PartTransform,
         newMode: ViewportMode,
         gcodePreview: GcodePreviewData?,
@@ -349,6 +365,14 @@ private class BuildPlateRenderer : GLSurfaceView.Renderer {
                 1f
             )
         }.ifEmpty { defaultToolColors() }
+        partColorOverrides = newPartColors.mapValues { (_, c) ->
+            floatArrayOf(
+                c.red.coerceAtLeast(0.24f),
+                c.green.coerceAtLeast(0.24f),
+                c.blue.coerceAtLeast(0.26f),
+                1f
+            )
+        }
 
         val renderableParts = parts.filterNot { it.isNegativePart }
         val sig = renderableParts.joinToString("|") { "${it.id}:${it.stlFile.absolutePath}:${it.stlFile.length()}" }
@@ -379,6 +403,7 @@ private class BuildPlateRenderer : GLSurfaceView.Renderer {
 
         if (gcodePreview !== gcodeRef) {
             gcodeRef = gcodePreview
+            gcodeCenter = computeGcodeCenter(gcodePreview)
             gcodeDirty = true
         }
     }
@@ -391,6 +416,10 @@ private class BuildPlateRenderer : GLSurfaceView.Renderer {
         // New EGL context invalidates any previous VBO names
         unitBeadVboId = 0
         gridVboId = 0
+        rulerVboId = 0
+        axisXVboId = 0
+        axisYVboId = 0
+        axisZVboId = 0
         nozzleTipMesh = null
         nozzleCollarMesh = null
         loadedMeshes = emptyList()
@@ -413,6 +442,8 @@ private class BuildPlateRenderer : GLSurfaceView.Renderer {
 
         buildUnitBeadGeometry()
         buildGridGeometry()
+        buildRulerGeometry()
+        buildAxisArrowsGeometry()
         buildNozzleGeometry()
 
         glReady = true
@@ -433,6 +464,7 @@ private class BuildPlateRenderer : GLSurfaceView.Renderer {
 
         if (gridDirty) {
             buildGridGeometry()
+            buildRulerGeometry()
             gridDirty = false
         }
         if (meshesDirty) {
@@ -479,27 +511,34 @@ private class BuildPlateRenderer : GLSurfaceView.Renderer {
 
         val halfBedX = bedWidth / 2f
         val halfBedY = bedDepth / 2f
+        val (orbitX, orbitY, orbitZ) = computeOrbitTarget(halfBedX, halfBedY)
 
         val azRad = Math.toRadians(azimuthDeg.toDouble())
         val elRad = Math.toRadians(elevationDeg.toDouble())
         val cosEl = cos(elRad).toFloat()
         val sinEl = sin(elRad).toFloat()
         val upZ = if (cosEl >= 0f) 1f else -1f
-        val camX = halfBedX + (distance * cosEl * sin(azRad).toFloat())
-        val camY = halfBedY - (distance * cosEl * cos(azRad).toFloat())
-        val camZ = targetZ + (distance * sinEl)
+        val camX = orbitX + (distance * cosEl * sin(azRad).toFloat())
+        val camY = orbitY - (distance * cosEl * cos(azRad).toFloat())
+        val camZ = orbitZ + (distance * sinEl)
 
         Matrix.setLookAtM(
             viewMatrix, 0,
             camX, camY, camZ,
-            halfBedX, halfBedY, targetZ,
+            orbitX, orbitY, orbitZ,
             0f, 0f, upZ
         )
         Matrix.multiplyMM(mvpMatrix, 0, projMatrix, 0, viewMatrix, 0)
 
-        // 1. Draw build plate grid
+        // 1. Draw build plate grid, edge millimeter rulers, and bottom-left XYZ axis arrows
         GLES30.glLineWidth(1.5f)
         drawLinesVbo(gridVboId, gridVertexCount, floatArrayOf(0.22f, 0.26f, 0.34f, 1f))
+        GLES30.glLineWidth(2.0f)
+        drawLinesVbo(rulerVboId, rulerVertexCount, floatArrayOf(0.56f, 0.64f, 0.76f, 1f))
+        GLES30.glLineWidth(3.5f)
+        drawLinesVbo(axisXVboId, axisXVertexCount, floatArrayOf(0.96f, 0.28f, 0.28f, 1f))
+        drawLinesVbo(axisYVboId, axisYVertexCount, floatArrayOf(0.28f, 0.88f, 0.45f, 1f))
+        drawLinesVbo(axisZVboId, axisZVertexCount, floatArrayOf(0.32f, 0.64f, 1.00f, 1f))
 
         // 2. Draw either Pre-Slice 3D Models or Post-Slice Hardware-Instanced 3D Bead Toolpaths + Nozzle
         if (mode == ViewportMode.SLICED_LAYERS && gpuLayers.isNotEmpty()) {
@@ -613,7 +652,8 @@ private class BuildPlateRenderer : GLSurfaceView.Renderer {
                 System.arraycopy(mvpMatrix, 0, modelMvpMatrix, 0, 16)
             }
             for (mesh in loadedMeshes) {
-                val col = slotColors.getOrElse(mesh.toolhead) { floatArrayOf(1f, 0.42f, 0.21f, 1f) }
+                val col = partColorOverrides[mesh.partId]
+                    ?: slotColors.getOrElse(mesh.toolhead) { floatArrayOf(1f, 0.42f, 0.21f, 1f) }
                 drawLitVboMesh(mesh, col, modelMvpMatrix, rotationMatrix)
             }
         }
@@ -946,6 +986,223 @@ private class BuildPlateRenderer : GLSurfaceView.Renderer {
         gridVboId = uploadFloatArrayToVbo(arr, arr.size)
     }
 
+    /**
+     * Builds millimeter ruler ticks (10 mm minor, 50 mm major) around the bed edges plus
+     * vector millimeter labels (50, 100, 150, 200, 250) along the front and left edges.
+     */
+    private fun buildRulerGeometry() {
+        deleteVbo(rulerVboId)
+        val w = bedWidth
+        val d = bedDepth
+        val z = 0.08f
+        val lines = mutableListOf<Float>()
+
+        fun seg(x1: Float, y1: Float, x2: Float, y2: Float) {
+            lines += x1; lines += y1; lines += z
+            lines += x2; lines += y2; lines += z
+        }
+
+        // Bed perimeter border
+        seg(0f, 0f, w, 0f)
+        seg(w, 0f, w, d)
+        seg(w, d, 0f, d)
+        seg(0f, d, 0f, 0f)
+
+        // 7-segment vector digit helper (origin at bottom-left of glyph, size cw x ch)
+        fun drawDigit(ch: Char, ox: Float, oy: Float, cw: Float, cyH: Float) {
+            val midY = oy + cyH * 0.5f
+            val topY = oy + cyH
+            val rx = ox + cw
+            val mask = when (ch) {
+                '0' -> 0b1111110
+                '1' -> 0b0110000
+                '2' -> 0b1101101
+                '3' -> 0b1111001
+                '4' -> 0b0110011
+                '5' -> 0b1011011
+                '6' -> 0b1011111
+                '7' -> 0b1110000
+                '8' -> 0b1111111
+                '9' -> 0b1111011
+                else -> 0
+            }
+            if ((mask and 0b1000000) != 0) seg(ox, topY, rx, topY) // a
+            if ((mask and 0b0100000) != 0) seg(rx, midY, rx, topY) // b
+            if ((mask and 0b0010000) != 0) seg(rx, oy, rx, midY)   // c
+            if ((mask and 0b0001000) != 0) seg(ox, oy, rx, oy)     // d
+            if ((mask and 0b0000100) != 0) seg(ox, oy, ox, midY)   // e
+            if ((mask and 0b0000010) != 0) seg(ox, midY, ox, topY) // f
+            if ((mask and 0b0000001) != 0) seg(ox, midY, rx, midY) // g
+        }
+
+        fun drawNumberCentered(num: Int, cx: Float, oy: Float, cw: Float = 2.6f, ch: Float = 4.2f, gap: Float = 1.1f) {
+            val s = num.toString()
+            val totalW = s.length * cw + (s.length - 1) * gap
+            var x = cx - totalW * 0.5f
+            for (c in s) {
+                drawDigit(c, x, oy, cw, ch)
+                x += cw + gap
+            }
+        }
+
+        fun drawNumberRightAligned(num: Int, rightX: Float, cy: Float, cw: Float = 2.6f, ch: Float = 4.2f, gap: Float = 1.1f) {
+            val s = num.toString()
+            val totalW = s.length * cw + (s.length - 1) * gap
+            var x = rightX - totalW
+            val oy = cy - ch * 0.5f
+            for (c in s) {
+                drawDigit(c, x, oy, cw, ch)
+                x += cw + gap
+            }
+        }
+
+        // X-axis ticks (front Y=0 and back Y=d)
+        var x = 0
+        while (x <= w.toInt()) {
+            val isMajor = (x % 50) == 0
+            val tickLen = if (isMajor) 5.0f else 2.5f
+            val xf = x.toFloat()
+            seg(xf, 0f, xf, -tickLen)
+            seg(xf, d, xf, d + tickLen)
+            if (isMajor && x > 0 && x <= w.toInt() - 6) {
+                drawNumberCentered(x, xf, -10.8f)
+            }
+            x += 10
+        }
+        seg(w, 0f, w, -5.0f)
+        seg(w, d, w, d + 5.0f)
+
+        // Y-axis ticks (left X=0 and right X=w)
+        var y = 0
+        while (y <= d.toInt()) {
+            val isMajor = (y % 50) == 0
+            val tickLen = if (isMajor) 5.0f else 2.5f
+            val yf = y.toFloat()
+            seg(0f, yf, -tickLen, yf)
+            seg(w, yf, w + tickLen, yf)
+            if (isMajor && y > 0 && y <= d.toInt() - 6) {
+                drawNumberRightAligned(y, -6.8f, yf)
+            }
+            y += 10
+        }
+        seg(0f, d, -5.0f, d)
+        seg(w, d, w + 5.0f, d)
+
+        val arr = lines.toFloatArray()
+        rulerVertexCount = arr.size / 3
+        rulerVboId = uploadFloatArrayToVbo(arr, arr.size)
+    }
+
+    private fun computeOrbitTarget(halfBedX: Float, halfBedY: Float): FloatArray {
+        val raw = combinedRawBounds
+        if (mode == ViewportMode.SLICED_LAYERS && gpuLayers.isNotEmpty()) {
+            val topVisible = maxVisibleLayer.coerceIn(0, gpuLayers.last().layerIndex)
+            val topZ = gpuLayers[topVisible].zHeight.coerceAtLeast(1f)
+            val oz = (topZ * 0.5f).coerceIn(1f, 128f)
+            return if (raw != null) {
+                floatArrayOf(halfBedX + transform.offsetX, halfBedY + transform.offsetY, oz)
+            } else {
+                val gc = gcodeCenter
+                if (gc != null) floatArrayOf(gc[0], gc[1], oz) else floatArrayOf(halfBedX, halfBedY, oz)
+            }
+        }
+        if (raw != null) {
+            val rotBounds = StlUtils.computeRotatedBounds(raw, transform)
+            return floatArrayOf(
+                halfBedX + transform.offsetX,
+                halfBedY + transform.offsetY,
+                (rotBounds.sizeZ * 0.5f).coerceIn(4f, 128f)
+            )
+        }
+        return floatArrayOf(halfBedX, halfBedY, targetZ)
+    }
+
+    private fun computeGcodeCenter(preview: GcodePreviewData?): FloatArray? {
+        if (preview == null || preview.layers.isEmpty()) return null
+        var minX = Float.POSITIVE_INFINITY
+        var minY = Float.POSITIVE_INFINITY
+        var maxX = Float.NEGATIVE_INFINITY
+        var maxY = Float.NEGATIVE_INFINITY
+        for (layer in preview.layers) {
+            for (arr in layer.segmentsByTool.values) {
+                var i = 0
+                while (i + 5 < arr.size) {
+                    val x1 = arr[i]; val y1 = arr[i + 1]
+                    val x2 = arr[i + 3]; val y2 = arr[i + 4]
+                    if (x1 < minX) minX = x1; if (x1 > maxX) maxX = x1
+                    if (x2 < minX) minX = x2; if (x2 > maxX) maxX = x2
+                    if (y1 < minY) minY = y1; if (y1 > maxY) maxY = y1
+                    if (y2 < minY) minY = y2; if (y2 > maxY) maxY = y2
+                    i += 6
+                }
+            }
+        }
+        return if (minX.isFinite() && maxX.isFinite() && minY.isFinite() && maxY.isFinite()) {
+            floatArrayOf((minX + maxX) * 0.5f, (minY + maxY) * 0.5f)
+        } else {
+            null
+        }
+    }
+
+    /**
+     * Builds color-coded XYZ axis arrows + 3D vector labels at the bottom-left bed origin `(0, 0, 0.2)`,
+     * opposite the purge tower corner `(205, 205)`.
+     */
+    private fun buildAxisArrowsGeometry() {
+        deleteVbo(axisXVboId)
+        deleteVbo(axisYVboId)
+        deleteVbo(axisZVboId)
+
+        val z0 = 0.25f
+        val len = 26f
+        val head = 4.2f
+        val spread = 2.0f
+
+        fun seg(list: MutableList<Float>, x1: Float, y1: Float, z1: Float, x2: Float, y2: Float, z2: Float) {
+            list += x1; list += y1; list += z1
+            list += x2; list += y2; list += z2
+        }
+
+        // X Axis (+X, Red) + "X" glyph
+        val xLines = mutableListOf<Float>()
+        seg(xLines, 0f, 0f, z0, len, 0f, z0)
+        seg(xLines, len, 0f, z0, len - head, spread, z0)
+        seg(xLines, len, 0f, z0, len - head, -spread, z0)
+        seg(xLines, len + 2.5f, -2f, z0, len + 6.5f, 2f, z0)
+        seg(xLines, len + 2.5f, 2f, z0, len + 6.5f, -2f, z0)
+        val xArr = xLines.toFloatArray()
+        axisXVertexCount = xArr.size / 3
+        axisXVboId = uploadFloatArrayToVbo(xArr, xArr.size)
+
+        // Y Axis (+Y, Green) + "Y" glyph
+        val yLines = mutableListOf<Float>()
+        seg(yLines, 0f, 0f, z0, 0f, len, z0)
+        seg(yLines, 0f, len, z0, spread, len - head, z0)
+        seg(yLines, 0f, len, z0, -spread, len - head, z0)
+        seg(yLines, -2f, len + 6.5f, z0, 0f, len + 4.3f, z0)
+        seg(yLines, 2f, len + 6.5f, z0, 0f, len + 4.3f, z0)
+        seg(yLines, 0f, len + 4.3f, z0, 0f, len + 2.2f, z0)
+        val yArr = yLines.toFloatArray()
+        axisYVertexCount = yArr.size / 3
+        axisYVboId = uploadFloatArrayToVbo(yArr, yArr.size)
+
+        // Z Axis (+Z, Blue) + "Z" glyph
+        val zLines = mutableListOf<Float>()
+        seg(zLines, 0f, 0f, z0, 0f, 0f, z0 + len)
+        seg(zLines, 0f, 0f, z0 + len, spread, 0f, z0 + len - head)
+        seg(zLines, 0f, 0f, z0 + len, -spread, 0f, z0 + len - head)
+        seg(zLines, 0f, 0f, z0 + len, 0f, spread, z0 + len - head)
+        seg(zLines, 0f, 0f, z0 + len, 0f, -spread, z0 + len - head)
+        val zTop = z0 + len + 6.5f
+        val zBot = z0 + len + 2.5f
+        seg(zLines, -2f, 0f, zTop, 2f, 0f, zTop)
+        seg(zLines, 2f, 0f, zTop, -2f, 0f, zBot)
+        seg(zLines, -2f, 0f, zBot, 2f, 0f, zBot)
+        val zArr = zLines.toFloatArray()
+        axisZVertexCount = zArr.size / 3
+        axisZVboId = uploadFloatArrayToVbo(zArr, zArr.size)
+    }
+
     private fun buildCenteredGpuMeshes(parts: List<MeshPart>): List<GpuMesh> {
         val raw = combinedRawBounds ?: return emptyList()
         val offsetX = -(raw.minX + raw.maxX) / 2f
@@ -954,11 +1211,12 @@ private class BuildPlateRenderer : GLSurfaceView.Renderer {
         val perPartBudget = (900_000 / maxOf(1, parts.size)).coerceIn(80_000, 900_000)
 
         return parts.mapNotNull { part ->
-            loadStlToGpuVboSafely(part.stlFile, part.toolhead, offsetX, offsetY, offsetZ, perPartBudget)
+            loadStlToGpuVboSafely(part.id, part.stlFile, part.toolhead, offsetX, offsetY, offsetZ, perPartBudget)
         }
     }
 
     private fun loadStlToGpuVboSafely(
+        partId: String,
         file: File,
         toolhead: Int,
         ox: Float,
@@ -967,14 +1225,14 @@ private class BuildPlateRenderer : GLSurfaceView.Renderer {
         maxTriangles: Int
     ): GpuMesh? {
         return try {
-            loadStlToGpuVbo(file, toolhead, ox, oy, oz, maxTriangles)
+            loadStlToGpuVbo(partId, file, toolhead, ox, oy, oz, maxTriangles)
         } catch (oom: OutOfMemoryError) {
             Log.w("Forge3D", "OOM staging ${file.name} at $maxTriangles tris, retrying at lower detail", oom)
             stagingByteBuf = null
             stagingFloatBuf = null
             System.gc()
             try {
-                loadStlToGpuVbo(file, toolhead, ox, oy, oz, maxOf(15_000, maxTriangles / 4))
+                loadStlToGpuVbo(partId, file, toolhead, ox, oy, oz, maxOf(15_000, maxTriangles / 4))
             } catch (t: Throwable) {
                 Log.w("Forge3D", "Fallback GPU load failed for ${file.name}", t)
                 null
@@ -986,6 +1244,7 @@ private class BuildPlateRenderer : GLSurfaceView.Renderer {
     }
 
     private fun loadStlToGpuVbo(
+        partId: String,
         file: File,
         toolhead: Int,
         ox: Float,
@@ -1137,7 +1396,7 @@ private class BuildPlateRenderer : GLSurfaceView.Renderer {
         if (emittedTris <= 0) return null
         val vertCount = emittedTris * 3
         val vbo = uploadStagingToVbo(vertCount * 6)
-        return if (vbo != 0) GpuMesh(vboId = vbo, vertexCount = vertCount, toolhead = toolhead) else null
+        return if (vbo != 0) GpuMesh(vboId = vbo, vertexCount = vertCount, toolhead = toolhead, partId = partId) else null
     }
 
     private fun ensureStagingBuffer(floatCount: Int): FloatBuffer {

@@ -32,6 +32,26 @@ data class PartTransform(
             scalePercent == 100f && offsetX == 0f && offsetY == 0f
 }
 
+@Serializable
+data class VirtualColorMix(
+    val primaryToolhead: Int,
+    val secondaryToolhead: Int,
+    val primaryRatio: Float = 0.5f
+) {
+    /**
+     * Deterministic Bresenham-style layer alternation so layer 0 always starts on [primaryToolhead]
+     * and the ratio of [primaryToolhead] layers matches [primaryRatio].
+     */
+    fun pickToolheadForLayer(layerIndex: Int): Int {
+        if (primaryToolhead == secondaryToolhead) return primaryToolhead
+        val r = primaryRatio.coerceIn(0.05f, 0.95f)
+        val idx = layerIndex.coerceAtLeast(0)
+        val cur = kotlin.math.ceil(((idx + 1) * r).toDouble()).toInt()
+        val prev = kotlin.math.ceil((idx * r).toDouble()).toInt()
+        return if (cur > prev) primaryToolhead else secondaryToolhead
+    }
+}
+
 data class MeshPart(
     val id: String,
     val name: String,
@@ -43,8 +63,18 @@ data class MeshPart(
     val isPaintedInlay: Boolean = false, // Closed inward-thickened inlay carved from painted surface triangles
     val sourcePaintExtruder: Int? = null, // Original 1-based paint_color extruder bucket (1..15) if painted inlay
     val isNegativePart: Boolean = false, // Negative/boolean cutout volume (listed for deletion, not rendered)
-    val groupId: String = id // Parts sharing a groupId (e.g. articulated flexy animal) move & arrange as one unit
-)
+    val groupId: String = id, // Parts sharing a groupId (e.g. articulated flexy animal) move & arrange as one unit
+    val virtualMix: VirtualColorMix? = null // Optional alternating-layer virtual color blend (e.g. Black + White -> Gray)
+) {
+    fun effectiveToolheads(maxToolIdx: Int = 3): List<Int> {
+        if (isNegativePart) return emptyList()
+        val p = toolhead.coerceIn(0, maxToolIdx)
+        val mix = virtualMix ?: return listOf(p)
+        val a = mix.primaryToolhead.coerceIn(0, maxToolIdx)
+        val b = mix.secondaryToolhead.coerceIn(0, maxToolIdx)
+        return if (a == b) listOf(a) else listOf(a, b)
+    }
+}
 
 enum class MaterialPreset(
     val displayName: String,

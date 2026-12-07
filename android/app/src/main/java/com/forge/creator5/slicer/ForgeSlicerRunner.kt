@@ -854,6 +854,99 @@ class ForgeSlicerRunner(private val context: Context) {
         }
 
         /**
+         * Applies alternating-layer toolhead switches for any [MeshPart.virtualMix] in [config].
+         * Layer 0 stays on `primaryToolhead`; subsequent layers alternate between `primaryToolhead`
+         * and `secondaryToolhead` using Creator 5's Klipper toolchange sequence.
+         */
+        fun applyVirtualColorMixToGcode(gcodeFile: File, config: SliceConfig) {
+            val m = config.machineProfile
+            val toolCount = m.toolheadCount.coerceAtLeast(1)
+            val maxToolIdx = toolCount - 1
+            val activeMixes = config.parts
+                .filterNot { it.isNegativePart }
+                .mapNotNull { it.virtualMix }
+                .filter { it.primaryToolhead in 0..maxToolIdx && it.secondaryToolhead in 0..maxToolIdx && it.primaryToolhead != it.secondaryToolhead }
+                .associateBy { it.primaryToolhead }
+            if (activeMixes.isEmpty()) return
+
+            val materials = (0 until toolCount).map { config.toolheadMaterials[it] ?: MaterialPreset.PLA }
+            val temps = materials.map { it.nozzleTemp.coerceAtMost(m.maxNozzleTemp) }
+            val idleTemps = materials.map { it.standbyTemp.coerceAtMost(m.maxNozzleTemp) }
+            val retractMm = m.retractLengthToolchangeMm
+            val retractFeed = m.retractSpeedMmS * 60
+            val template = m.buildToolchangeGcode()
+
+            fun buildSwitchBlock(prevTool: Int, nextTool: Int): String {
+                val body = template
+                    .replace("[previous_extruder]", prevTool.toString())
+                    .replace("[next_extruder]", nextTool.toString())
+                    .replace("{idle_temperature[previous_extruder]}", idleTemps[prevTool].toString())
+                    .replace("{temperature[next_extruder]}", temps[nextTool].toString())
+                    .replace("{nozzle_temperature[next_extruder]}", temps[nextTool].toString())
+                    .replace("{first_layer_temperature[next_extruder]}", temps[nextTool].toString())
+                return buildString {
+                    if (retractMm > 0.0) {
+                        append("G1 E-${"%.2f".format(Locale.US, retractMm)} F$retractFeed\n")
+                    }
+                    append(body)
+                    if (!body.endsWith("\n")) append("\n")
+                    if (retractMm > 0.0) {
+                        append("G1 E${"%.2f".format(Locale.US, retractMm)} F$retractFeed\n")
+                    }
+                }
+            }
+
+            val initialTool = primaryToolhead(config)
+            var currentTool = initialTool
+            var layerIdx = -1
+            var pendingMixSwitch: Int? = null
+            var inEndGcode = false
+
+            val tmpFile = File(gcodeFile.parentFile, "${gcodeFile.name}.mix.tmp")
+            tmpFile.bufferedWriter(Charsets.UTF_8, 64 * 1024).use { out ->
+                gcodeFile.bufferedReader(Charsets.UTF_8, 64 * 1024).useLines { lines ->
+                    for (rawLine in lines) {
+                        val trimmed = rawLine.trim()
+                        if (trimmed.startsWith(";end_gcode")) {
+                            inEndGcode = true
+                        }
+                        if (!inEndGcode) {
+                            val toolMatch = TOOL_CMD_RE.matchEntire(trimmed)
+                            if (toolMatch != null) {
+                                val t = toolMatch.groupValues[1].toIntOrNull()
+                                if (t != null) currentTool = t
+                            } else if (trimmed.startsWith(";LAYER_CHANGE") || trimmed.startsWith(";LAYER:")) {
+                                layerIdx++
+                                val activeMix = activeMixes.values.firstOrNull {
+                                    currentTool == it.primaryToolhead || currentTool == it.secondaryToolhead
+                                }
+                                if (activeMix != null) {
+                                    val targetTool = activeMix.pickToolheadForLayer(layerIdx)
+                                    if (targetTool != currentTool) {
+                                        pendingMixSwitch = targetTool
+                                    }
+                                }
+                            } else if (pendingMixSwitch != null && !trimmed.startsWith(";") && trimmed.isNotEmpty()) {
+                                val nextTool = pendingMixSwitch!!
+                                pendingMixSwitch = null
+                                if (nextTool != currentTool) {
+                                    out.write(buildSwitchBlock(currentTool, nextTool))
+                                    currentTool = nextTool
+                                }
+                            }
+                        }
+                        out.write(rawLine)
+                        out.newLine()
+                    }
+                }
+            }
+            if (tmpFile.exists() && tmpFile.length() > 0) {
+                gcodeFile.delete()
+                tmpFile.renameTo(gcodeFile)
+            }
+        }
+
+        /**
          * Wraps sliced `libslic3r` G-code with Flash Studio / OrcaSlicer-compatible
          * `; HEADER_BLOCK_START`, `; EXECUTABLE_BLOCK_START`, and `; CONFIG_BLOCK_START`
          * metadata when [MachineProfile.postProcessMode] is [GcodePostProcessMode.FLASHFORGE_ORCA].
@@ -878,7 +971,7 @@ class ForgeSlicerRunner(private val context: Context) {
             val initialTool = primaryToolhead(config)
             val supportTool = (config.supportToolhead ?: initialTool).coerceIn(0, maxToolIdx)
             val usedToolheads = buildSet {
-                config.parts.forEach { add(it.toolhead.coerceIn(0, maxToolIdx)) }
+                config.parts.forEach { part -> addAll(part.effectiveToolheads(maxToolIdx)) }
                 if (p.supportMode != SupportMode.NONE) add(supportTool)
             }
             val enablePrimeTower = p.primeTowerEnabled && toolCount > 1 && usedToolheads.size > 1
@@ -1184,6 +1277,7 @@ class ForgeSlicerRunner(private val context: Context) {
                 }
 
                 onProgress(SliceProgress("Formatting G-code...", 0.97f))
+                applyVirtualColorMixToGcode(outputGcode, config)
                 val preMetrics = scanPrePostProcessMetrics(outputGcode)
                 val layerCount = preMetrics.layerCount
                 val mmPerTool = nativeResult.usedFilamentMmPerExtruder

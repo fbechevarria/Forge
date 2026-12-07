@@ -72,6 +72,7 @@ import com.forge.creator5.slicer.ModelComplexityAnalyzer
 import com.forge.creator5.slicer.StlUtils
 import com.forge.creator5.slicer.SupportMode
 import com.forge.creator5.slicer.SupportStructure
+import com.forge.creator5.slicer.VirtualColorMix
 import java.io.File
 
 @Composable
@@ -84,6 +85,7 @@ fun SlicerScreen(
     onAutoArrange: () -> Unit,
     onSelectGroup: (String) -> Unit,
     onAssignToolhead: (String, Int) -> Unit,
+    onAssignVirtualMix: (String, VirtualColorMix?) -> Unit,
     onRemovePart: (String) -> Unit,
     onSelectMachineProfile: (String) -> Unit,
     onSelectPrintProfile: (String) -> Unit,
@@ -136,6 +138,26 @@ fun SlicerScreen(
         // Render using the printer's loaded toolhead colors when connected;
         // fall back to the .3mf color only when offline.
         parseToolColor(printerHex ?: modelHex, idx)
+    }
+
+    val partPreviewColors: Map<String, Color> = remember(state.parts, slotColors) {
+        buildMap {
+            for (part in state.parts) {
+                val mix = part.virtualMix ?: continue
+                val c1 = slotColors.getOrElse(mix.primaryToolhead) { Color.White }
+                val c2 = slotColors.getOrElse(mix.secondaryToolhead) { Color.Gray }
+                val r = mix.primaryRatio.coerceIn(0.05f, 0.95f)
+                put(
+                    part.id,
+                    Color(
+                        red = c1.red * r + c2.red * (1f - r),
+                        green = c1.green * r + c2.green * (1f - r),
+                        blue = c1.blue * r + c2.blue * (1f - r),
+                        alpha = 1f
+                    )
+                )
+            }
+        }
     }
 
     val modelWarning = remember(state.parts, state.transform, state.activePrintProfile) {
@@ -275,6 +297,7 @@ fun SlicerScreen(
                 Viewport3DCard(
                     state = state,
                     slotColors = slotColors,
+                    partPreviewColors = partPreviewColors,
                     onViewportModeChange = onViewportModeChange,
                     onMaxVisibleLayerChange = onMaxVisibleLayerChange,
                     onShowTravelMovesChange = onShowTravelMovesChange,
@@ -337,9 +360,11 @@ fun SlicerScreen(
                     toolheadCount = toolCount,
                     slotColors = slotColors,
                     loadedToolheads = loadedToolheads,
+                    partPreviewColors = partPreviewColors,
                     isSelectedGroup = multiGroup && part.groupId == state.selectedGroupId,
                     onSelectGroup = { onSelectGroup(part.groupId) },
                     onAssignToolhead = { t -> onAssignToolhead(part.id, t) },
+                    onAssignVirtualMix = { mix -> onAssignVirtualMix(part.id, mix) },
                     onRemove = { onRemovePart(part.id) }
                 )
             }
@@ -482,10 +507,12 @@ private fun MeshPartCard(
     part: MeshPart,
     toolheadCount: Int,
     slotColors: List<Color>,
+    partPreviewColors: Map<String, Color>,
     loadedToolheads: Set<Int>,
     isSelectedGroup: Boolean,
     onSelectGroup: () -> Unit,
     onAssignToolhead: (Int) -> Unit,
+    onAssignVirtualMix: (VirtualColorMix?) -> Unit,
     onRemove: () -> Unit
 ) {
     Card(
@@ -516,11 +543,13 @@ private fun MeshPartCard(
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         if (!part.isNegativePart) {
+                            val swatchColor = partPreviewColors[part.id]
+                                ?: slotColors.getOrElse(part.toolhead) { Color.Gray }
                             Box(
                                 modifier = Modifier
                                     .size(12.dp)
                                     .clip(CircleShape)
-                                    .background(slotColors.getOrElse(part.toolhead) { Color.Gray })
+                                    .background(swatchColor)
                                     .border(1.dp, Color.White.copy(alpha = 0.6f), CircleShape)
                             )
                         }
@@ -558,10 +587,14 @@ private fun MeshPartCard(
             }
 
             if (toolheadCount > 1 && !part.isNegativePart) {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                val activeMix = part.virtualMix
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
                     for (t in 0 until toolheadCount) {
                         val isLoaded = t in loadedToolheads
-                        val selected = part.toolhead == t
+                        val selected = activeMix == null && part.toolhead == t
                         Row(
                             modifier = Modifier
                                 .alpha(if (isLoaded) 1f else 0.35f)
@@ -592,6 +625,107 @@ private fun MeshPartCard(
                                 style = MaterialTheme.typography.labelMedium,
                                 fontWeight = FontWeight.Bold
                             )
+                        }
+                    }
+
+                    if (loadedToolheads.size >= 2) {
+                        val mixSelected = activeMix != null
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(
+                                    if (mixSelected) MaterialTheme.colorScheme.primaryContainer
+                                    else MaterialTheme.colorScheme.surfaceVariant
+                                )
+                                .border(
+                                    width = if (mixSelected) 1.5.dp else 0.dp,
+                                    color = if (mixSelected) MaterialTheme.colorScheme.primary else Color.Transparent,
+                                    shape = RoundedCornerShape(8.dp)
+                                )
+                                .clickable {
+                                    if (mixSelected) {
+                                        onAssignVirtualMix(null)
+                                    } else {
+                                        val sorted = loadedToolheads.sorted()
+                                        val p = part.toolhead.takeIf { it in loadedToolheads } ?: sorted.first()
+                                        val s = sorted.firstOrNull { it != p } ?: sorted.last()
+                                        onAssignVirtualMix(VirtualColorMix(p, s, 0.5f))
+                                    }
+                                }
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Mix",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                }
+
+                if (activeMix != null && loadedToolheads.size >= 2) {
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f))
+                            .padding(8.dp)
+                    ) {
+                        Text(
+                            "Virtual Layer Blend (alternating layers: T${activeMix.primaryToolhead} + T${activeMix.secondaryToolhead})",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("B:", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold)
+                            for (t in loadedToolheads.sorted()) {
+                                val isSec = activeMix.secondaryToolhead == t
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(if (isSec) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface)
+                                        .border(
+                                            width = if (isSec) 1.dp else 0.dp,
+                                            color = if (isSec) MaterialTheme.colorScheme.primary else Color.Transparent,
+                                            shape = RoundedCornerShape(6.dp)
+                                        )
+                                        .clickable {
+                                            val newP = if (t == activeMix.primaryToolhead) {
+                                                loadedToolheads.firstOrNull { it != t } ?: activeMix.primaryToolhead
+                                            } else {
+                                                activeMix.primaryToolhead
+                                            }
+                                            onAssignVirtualMix(activeMix.copy(primaryToolhead = newP, secondaryToolhead = t))
+                                        }
+                                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                                ) {
+                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(10.dp)
+                                                .clip(CircleShape)
+                                                .background(slotColors.getOrElse(t) { Color.Gray })
+                                        )
+                                        Text("T$t", style = MaterialTheme.typography.labelSmall)
+                                    }
+                                }
+                            }
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Text("Ratio:", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold)
+                            listOf(0.25f to "25/75", 0.50f to "50/50", 0.75f to "75/25").forEach { (ratio, label) ->
+                                val selectedRatio = kotlin.math.abs(activeMix.primaryRatio - ratio) < 0.05f
+                                FilterChip(
+                                    selected = selectedRatio,
+                                    onClick = { onAssignVirtualMix(activeMix.copy(primaryRatio = ratio)) },
+                                    label = { Text(label, style = MaterialTheme.typography.labelSmall) }
+                                )
+                            }
                         }
                     }
                 }
@@ -795,7 +929,7 @@ private fun SliceSettingsCard(
             }
 
             if (machine.toolheadCount > 1) {
-                val usedToolCount = state.parts.map { it.toolhead }.distinct().size
+                val usedToolCount = state.parts.flatMap { it.effectiveToolheads(machine.toolheadCount - 1) }.distinct().size
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -827,6 +961,7 @@ private fun SliceSettingsCard(
 private fun Viewport3DCard(
     state: SlicerUiState,
     slotColors: List<Color>,
+    partPreviewColors: Map<String, Color>,
     onViewportModeChange: (ViewportMode) -> Unit,
     onMaxVisibleLayerChange: (Int) -> Unit,
     onShowTravelMovesChange: (Boolean) -> Unit,
@@ -917,6 +1052,7 @@ private fun Viewport3DCard(
                 BuildPlate3DView(
                     parts = state.parts,
                     slotColors = slotColors,
+                    partPreviewColors = partPreviewColors,
                     transform = state.transform,
                     mode = state.viewportMode,
                     gcodePreview = state.gcodePreview,
