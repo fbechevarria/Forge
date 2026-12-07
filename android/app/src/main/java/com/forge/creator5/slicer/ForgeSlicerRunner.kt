@@ -854,9 +854,9 @@ class ForgeSlicerRunner(private val context: Context) {
         }
 
         /**
-         * Applies alternating-layer toolhead switches for any [MeshPart.virtualMix] in [config].
-         * Layer 0 stays on `primaryToolhead`; subsequent layers alternate between `primaryToolhead`
-         * and `secondaryToolhead` using Creator 5's Klipper toolchange sequence.
+         * Applies alternating-layer toolhead switches ONLY to parts whose original `libslic3r`
+         * toolhead has a [MeshPart.virtualMix] in [config]. Solid parts on other toolheads
+         * (including the secondary color) remain untouched on every layer.
          */
         fun applyVirtualColorMixToGcode(gcodeFile: File, config: SliceConfig) {
             val m = config.machineProfile
@@ -871,25 +871,28 @@ class ForgeSlicerRunner(private val context: Context) {
 
             val materials = (0 until toolCount).map { config.toolheadMaterials[it] ?: MaterialPreset.PLA }
             val temps = materials.map { it.nozzleTemp.coerceAtMost(m.maxNozzleTemp) }
+            val firstTemps = materials.map { it.firstLayerNozzleTemp.coerceAtMost(m.maxNozzleTemp) }
             val idleTemps = materials.map { it.standbyTemp.coerceAtMost(m.maxNozzleTemp) }
             val retractMm = m.retractLengthToolchangeMm
             val retractFeed = m.retractSpeedMmS * 60
-            val template = m.buildToolchangeGcode()
 
-            fun buildSwitchBlock(prevTool: Int, nextTool: Int): String {
-                val body = template
-                    .replace("[previous_extruder]", prevTool.toString())
-                    .replace("[next_extruder]", nextTool.toString())
-                    .replace("{idle_temperature[previous_extruder]}", idleTemps[prevTool].toString())
-                    .replace("{temperature[next_extruder]}", temps[nextTool].toString())
-                    .replace("{nozzle_temperature[next_extruder]}", temps[nextTool].toString())
-                    .replace("{first_layer_temperature[next_extruder]}", temps[nextTool].toString())
+            fun buildSwitchBlock(prevTool: Int, nextTool: Int, layerNum: Int): String {
+                if (m.postProcessMode == GcodePostProcessMode.PRUSA_STANDARD) {
+                    return "T$nextTool\n"
+                }
+                val targetTemp = if (layerNum <= 0) firstTemps[nextTool] else temps[nextTool]
                 return buildString {
                     if (retractMm > 0.0) {
                         append("G1 E-${"%.2f".format(Locale.US, retractMm)} F$retractFeed\n")
                     }
-                    append(body)
-                    if (!body.endsWith("\n")) append("\n")
+                    if (prevTool in 0 until toolCount && prevTool != nextTool) {
+                        append("M104 T$prevTool S${idleTemps[prevTool]}\n")
+                    }
+                    append("T$nextTool\n")
+                    append("M109 T$nextTool S$targetTemp\n")
+                    if (m.pressureAdvance > 0.0) {
+                        append("SET_PRESSURE_ADVANCE ADVANCE=${"%.3f".format(Locale.US, m.pressureAdvance).trimEnd('0').trimEnd('.')}\n")
+                    }
                     if (retractMm > 0.0) {
                         append("G1 E${"%.2f".format(Locale.US, retractMm)} F$retractFeed\n")
                     }
@@ -897,9 +900,12 @@ class ForgeSlicerRunner(private val context: Context) {
             }
 
             val initialTool = primaryToolhead(config)
-            var currentTool = initialTool
+            var origTool = initialTool
+            var emittedTool = initialTool
             var layerIdx = -1
-            var pendingMixSwitch: Int? = null
+            var pendingLayerSwitch: Int? = null
+            var pendingM104Line: String? = null
+            var skipM109Tool = -1
             var inEndGcode = false
 
             val tmpFile = File(gcodeFile.parentFile, "${gcodeFile.name}.mix.tmp")
@@ -908,36 +914,89 @@ class ForgeSlicerRunner(private val context: Context) {
                     for (rawLine in lines) {
                         val trimmed = rawLine.trim()
                         if (trimmed.startsWith(";end_gcode")) {
+                            pendingM104Line?.let { out.write(it); out.newLine(); pendingM104Line = null }
                             inEndGcode = true
                         }
-                        if (!inEndGcode) {
-                            val toolMatch = TOOL_CMD_RE.matchEntire(trimmed)
-                            if (toolMatch != null) {
-                                val t = toolMatch.groupValues[1].toIntOrNull()
-                                if (t != null) currentTool = t
-                            } else if (trimmed.startsWith(";LAYER_CHANGE") || trimmed.startsWith(";LAYER:")) {
-                                layerIdx++
-                                val activeMix = activeMixes.values.firstOrNull {
-                                    currentTool == it.primaryToolhead || currentTool == it.secondaryToolhead
-                                }
-                                if (activeMix != null) {
-                                    val targetTool = activeMix.pickToolheadForLayer(layerIdx)
-                                    if (targetTool != currentTool) {
-                                        pendingMixSwitch = targetTool
+                        if (inEndGcode || layerIdx < 0) {
+                            if (!inEndGcode) {
+                                val tm = TOOL_CMD_RE.matchEntire(trimmed)
+                                if (tm != null) {
+                                    tm.groupValues[1].toIntOrNull()?.let { t ->
+                                        origTool = t
+                                        emittedTool = t
                                     }
                                 }
-                            } else if (pendingMixSwitch != null && !trimmed.startsWith(";") && trimmed.isNotEmpty()) {
-                                val nextTool = pendingMixSwitch!!
-                                pendingMixSwitch = null
-                                if (nextTool != currentTool) {
-                                    out.write(buildSwitchBlock(currentTool, nextTool))
-                                    currentTool = nextTool
+                                if (trimmed.startsWith(";LAYER_CHANGE") || trimmed.startsWith(";LAYER:")) {
+                                    layerIdx++
+                                    val desired = activeMixes[origTool]?.pickToolheadForLayer(layerIdx) ?: origTool
+                                    pendingLayerSwitch = if (desired != emittedTool) desired else null
                                 }
                             }
+                            out.write(rawLine)
+                            out.newLine()
+                            continue
                         }
+
+                        // Inside executable layers (layerIdx >= 0):
+                        val toolMatch = TOOL_CMD_RE.matchEntire(trimmed)
+                        if (toolMatch != null) {
+                            pendingM104Line = null // Discard libslic3r's pre-T M104; buildSwitchBlock emits the exact one
+                            pendingLayerSwitch = null
+                            val nextOrig = toolMatch.groupValues[1].toIntOrNull()
+                            if (nextOrig != null) {
+                                origTool = nextOrig
+                                skipM109Tool = nextOrig
+                                val desired = activeMixes[origTool]?.pickToolheadForLayer(layerIdx) ?: origTool
+                                if (desired != emittedTool) {
+                                    out.write(buildSwitchBlock(emittedTool, desired, layerIdx))
+                                    emittedTool = desired
+                                }
+                            }
+                            continue
+                        }
+
+                        if (skipM109Tool >= 0 && trimmed.startsWith("M109 T$skipM109Tool ")) {
+                            skipM109Tool = -1
+                            continue
+                        }
+                        if (trimmed.isNotEmpty() && !trimmed.startsWith(";")) {
+                            skipM109Tool = -1
+                        }
+
+                        if (trimmed.startsWith("M104 T")) {
+                            pendingM104Line?.let { out.write(it); out.newLine() }
+                            pendingM104Line = rawLine
+                            continue
+                        }
+
+                        pendingM104Line?.let {
+                            out.write(it)
+                            out.newLine()
+                            pendingM104Line = null
+                        }
+
+                        if (trimmed.startsWith(";LAYER_CHANGE") || trimmed.startsWith(";LAYER:")) {
+                            layerIdx++
+                            val desired = activeMixes[origTool]?.pickToolheadForLayer(layerIdx) ?: origTool
+                            pendingLayerSwitch = if (desired != emittedTool) desired else null
+                            out.write(rawLine)
+                            out.newLine()
+                            continue
+                        }
+
+                        if (pendingLayerSwitch != null && trimmed.isNotEmpty() && !trimmed.startsWith(";")) {
+                            val next = pendingLayerSwitch!!
+                            pendingLayerSwitch = null
+                            if (next != emittedTool) {
+                                out.write(buildSwitchBlock(emittedTool, next, layerIdx))
+                                emittedTool = next
+                            }
+                        }
+
                         out.write(rawLine)
                         out.newLine()
                     }
+                    pendingM104Line?.let { out.write(it); out.newLine() }
                 }
             }
             if (tmpFile.exists() && tmpFile.length() > 0) {

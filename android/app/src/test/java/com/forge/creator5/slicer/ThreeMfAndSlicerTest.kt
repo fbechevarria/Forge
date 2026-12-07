@@ -1498,37 +1498,78 @@ class ThreeMfAndSlicerTest {
             val gcode = File(dir, "mix.gcode")
             gcode.writeText(
                 """
+                T0
                 ;LAYER_CHANGE
                 ;Z:0.25
-                G1 X10 Y10 E0.5
+                G1 X10 Y10 E0.5 ; body layer 0
+                M104 T0 S130
+                T3
+                M109 T3 S210
+                G1 X12 Y12 E0.5 ; eyes layer 0
                 ;LAYER_CHANGE
                 ;Z:0.45
-                G1 X20 Y20 E0.5
+                G1 X14 Y14 E0.5 ; eyes layer 1 (stays T3)
+                M104 T3 S130
+                T0
+                M109 T0 S210
+                G1 X20 Y20 E0.5 ; body layer 1 (wants T3!)
                 ;LAYER_CHANGE
                 ;Z:0.65
-                G1 X30 Y30 E0.5
+                G1 X30 Y30 E0.5 ; body layer 2 (wants T0)
+                M104 T0 S130
+                T3
+                M109 T3 S210
+                G1 X32 Y32 E0.5 ; eyes layer 2 (stays T3)
                 ;end_gcode
                 M104 T0 S0
                 """.trimIndent()
             )
-            val part = MeshPart(
+            val bodyPart = MeshPart(
                 id = "1",
-                name = "Cube",
-                stlFile = File(dir, "cube.stl"),
+                name = "Body",
+                stlFile = File(dir, "body.stl"),
                 triangleCount = 12,
                 bounds = BoundingBox(0f, 0f, 0f, 20f, 20f, 20f),
                 toolhead = 0,
                 virtualMix = mix50
             )
+            val eyesPart = MeshPart(
+                id = "2",
+                name = "Eyes",
+                stlFile = File(dir, "eyes.stl"),
+                triangleCount = 12,
+                bounds = BoundingBox(5f, 5f, 5f, 8f, 8f, 8f),
+                toolhead = 3,
+                virtualMix = null
+            )
             val cfg = SliceConfig(
-                parts = listOf(part),
+                parts = listOf(bodyPart, eyesPart),
                 machineProfile = BuiltInProfiles.CREATOR_5,
                 printProfile = BuiltInProfiles.STANDARD
             )
             ForgeSlicerRunner.applyVirtualColorMixToGcode(gcode, cfg)
-            val text = gcode.readText()
-            assertTrue(text.contains("T3"))
-            assertTrue(text.contains("T0"))
+            val lines = gcode.readLines()
+            var active = 0
+            var bodyL0 = -1; var eyesL0 = -1
+            var eyesL1 = -1; var bodyL1 = -1
+            var bodyL2 = -1; var eyesL2 = -1
+            for (l in lines) {
+                val t = l.trim()
+                if (t.startsWith("T") && t.drop(1).all { it.isDigit() }) active = t.drop(1).toInt()
+                if (l.contains("body layer 0")) bodyL0 = active
+                if (l.contains("eyes layer 0")) eyesL0 = active
+                if (l.contains("eyes layer 1")) eyesL1 = active
+                if (l.contains("body layer 1")) bodyL1 = active
+                if (l.contains("body layer 2")) bodyL2 = active
+                if (l.contains("eyes layer 2")) eyesL2 = active
+            }
+            assertEquals(0, bodyL0)
+            assertEquals(3, eyesL0)
+            assertEquals(3, eyesL1)
+            assertEquals(3, bodyL1)
+            assertEquals(0, bodyL2)
+            assertEquals(3, eyesL2)
+            assertFalse(lines.any { it.contains("{if ") })
         } finally {
             dir.deleteRecursively()
         }
