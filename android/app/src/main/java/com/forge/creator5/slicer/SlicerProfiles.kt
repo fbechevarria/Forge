@@ -71,8 +71,8 @@ data class MachineProfile(
     val maxJerkY: Int = 9,
     val maxJerkZ: Int = 3,
     val maxJerkE: Double = 2.5,
-    val wipeTowerX: Double = 205.0,
-    val wipeTowerY: Double = 205.0,
+    val wipeTowerX: Double = 180.0,
+    val wipeTowerY: Double = 220.0,
     val wipeTowerWidthMm: Double = 18.0,
     val wipeTowerBrimWidthMm: Double = 2.0,
     val pressureAdvance: Double = 0.025,
@@ -148,6 +148,7 @@ data class MachineProfile(
         if (postProcessMode == GcodePostProcessMode.PRUSA_STANDARD) return "T[next_extruder]"
         return buildList {
             add("{if previous_extruder != -1 && previous_extruder != next_extruder}M104 T[previous_extruder] S{idle_temperature[previous_extruder]}{endif}")
+            add("M104 T[next_extruder] S{if layer_num == 0}{first_layer_temperature[next_extruder]}{else}{temperature[next_extruder]}{endif}")
             add("T[next_extruder]")
             add("M109 T[next_extruder] S{if layer_num == 0}{first_layer_temperature[next_extruder]}{else}{temperature[next_extruder]}{endif}")
             if (pressureAdvance > 0.0) {

@@ -30,6 +30,7 @@ import java.util.zip.ZipFile
 import java.util.zip.ZipOutputStream
 import kotlin.coroutines.coroutineContext
 import kotlin.math.ceil
+import kotlin.math.sqrt
 
 data class ToolheadProfile(
     val index: Int,
@@ -89,7 +90,7 @@ data class PrusaSliceProfile(
                 .setExtraOption("filament_retract_lift", machineProfile.retractLiftMm.toString())
                 .setExtraOption("filament_retract_length_toolchange", machineProfile.retractLengthToolchangeMm.toString())
                 .setExtraOption("filament_wipe", "1")
-                .setExtraOption("filament_minimal_purge_on_wipe_tower", "3.0")
+                .setExtraOption("filament_minimal_purge_on_wipe_tower", "0.8")
                 .setExtraOption("min_fan_speed", th.fanSpeed.toString())
                 .setExtraOption("max_fan_speed", th.fanSpeed.toString())
                 .setExtraOption("bridge_fan_speed", "100")
@@ -297,11 +298,11 @@ class ForgeSlicerRunner(private val context: Context) {
                 "first_layer_extrusion_width" to "0.50",
                 "only_retract_when_crossing_perimeters" to "1",
                 "threads" to Runtime.getRuntime().availableProcessors().coerceIn(2, 6).toString(),
-                "resolution" to "0.02",
-                "gcode_resolution" to "0.02",
+                "resolution" to "0",
+                "gcode_resolution" to "0.0125",
                 "slice_closing_radius" to "0.049",
                 "arc_fitting" to "emit_center",
-                "ooze_prevention" to if (toolCount > 1 && usedToolheads.size > 1) "1" else "0",
+                "ooze_prevention" to "0",
                 "standby_temperature_delta" to "-80",
                 "support_material_extruder" to (supportTool + 1).toString(),
                 "support_material_interface_extruder" to (supportTool + 1).toString(),
@@ -888,6 +889,7 @@ class ForgeSlicerRunner(private val context: Context) {
                     if (prevTool in 0 until toolCount && prevTool != nextTool) {
                         append("M104 T$prevTool S${idleTemps[prevTool]}\n")
                     }
+                    append("M104 T$nextTool S$targetTemp\n")
                     append("T$nextTool\n")
                     append("M109 T$nextTool S$targetTemp\n")
                     if (m.pressureAdvance > 0.0) {
@@ -904,7 +906,7 @@ class ForgeSlicerRunner(private val context: Context) {
             var emittedTool = initialTool
             var layerIdx = -1
             var pendingLayerSwitch: Int? = null
-            var pendingM104Line: String? = null
+            val pendingM104Lines = mutableListOf<String>()
             var skipM109Tool = -1
             var inEndGcode = false
 
@@ -914,7 +916,8 @@ class ForgeSlicerRunner(private val context: Context) {
                     for (rawLine in lines) {
                         val trimmed = rawLine.trim()
                         if (trimmed.startsWith(";end_gcode")) {
-                            pendingM104Line?.let { out.write(it); out.newLine(); pendingM104Line = null }
+                            pendingM104Lines.forEach { out.write(it); out.newLine() }
+                            pendingM104Lines.clear()
                             inEndGcode = true
                         }
                         if (inEndGcode || layerIdx < 0) {
@@ -940,7 +943,7 @@ class ForgeSlicerRunner(private val context: Context) {
                         // Inside executable layers (layerIdx >= 0):
                         val toolMatch = TOOL_CMD_RE.matchEntire(trimmed)
                         if (toolMatch != null) {
-                            pendingM104Line = null // Discard libslic3r's pre-T M104; buildSwitchBlock emits the exact one
+                            pendingM104Lines.clear() // Discard libslic3r's pre-T M104 lines; buildSwitchBlock emits the exact ones
                             pendingLayerSwitch = null
                             val nextOrig = toolMatch.groupValues[1].toIntOrNull()
                             if (nextOrig != null) {
@@ -964,15 +967,13 @@ class ForgeSlicerRunner(private val context: Context) {
                         }
 
                         if (trimmed.startsWith("M104 T")) {
-                            pendingM104Line?.let { out.write(it); out.newLine() }
-                            pendingM104Line = rawLine
+                            pendingM104Lines.add(rawLine)
                             continue
                         }
 
-                        pendingM104Line?.let {
-                            out.write(it)
-                            out.newLine()
-                            pendingM104Line = null
+                        if (pendingM104Lines.isNotEmpty()) {
+                            pendingM104Lines.forEach { out.write(it); out.newLine() }
+                            pendingM104Lines.clear()
                         }
 
                         if (trimmed.startsWith(";LAYER_CHANGE") || trimmed.startsWith(";LAYER:")) {
@@ -996,7 +997,315 @@ class ForgeSlicerRunner(private val context: Context) {
                         out.write(rawLine)
                         out.newLine()
                     }
-                    pendingM104Line?.let { out.write(it); out.newLine() }
+                    pendingM104Lines.forEach { out.write(it); out.newLine() }
+                    pendingM104Lines.clear()
+                }
+            }
+            if (tmpFile.exists() && tmpFile.length() > 0) {
+                gcodeFile.delete()
+                tmpFile.renameTo(gcodeFile)
+            }
+        }
+
+        private data class TimeCheckpoint(
+            val lineIdx: Int,
+            val timeSec: Double
+        )
+
+        private data class ToolSwitchEvent(
+            val switchLineIdx: Int,
+            val prevTool: Int,
+            val nextTool: Int,
+            val timeSec: Double,
+            var targetTemp: Int,
+            val cooldownLineIdx: Int?
+        )
+
+        private fun parseToolAndTempParams(code: String): Pair<Int?, Int?> {
+            var tool: Int? = null
+            var temp: Int? = null
+            val parts = code.trim().split(WS_RE)
+            for (i in 1 until parts.size) {
+                val p = parts[i]
+                if (p.length >= 2) {
+                    when (p[0]) {
+                        'T' -> tool = p.substring(1).toIntOrNull()
+                        'S' -> temp = p.substring(1).toDoubleOrNull()?.toInt()
+                    }
+                }
+            }
+            return tool to temp
+        }
+
+        private fun parseAxisToken(code: String, axis: Char): Double? {
+            var idx = 0
+            val len = code.length
+            while (idx < len) {
+                if (code[idx] == axis && (idx == 0 || code[idx - 1].isWhitespace())) {
+                    val start = idx + 1
+                    var end = start
+                    while (end < len) {
+                        val c = code[end]
+                        if (c.isDigit() || c == '.' || c == '-') end++ else break
+                    }
+                    if (end > start) {
+                        return code.substring(start, end).toDoubleOrNull()
+                    }
+                }
+                idx++
+            }
+            return null
+        }
+
+        /**
+         * Two-pass streaming lookahead optimizer that cuts Creator 5 toolhead switching wait time:
+         *  1. Injects non-blocking `M104 T<next> S<target>` ~[preheatLeadSeconds] before each switch
+         *     (plus +10s extra lead on a nozzle's first warm-up from cold) so it heats in parallel.
+         *  2. Skips standby cooldown on short gaps (`<= preheatLeadSeconds`) so nozzles stay hot.
+         *  3. Turns off (`M104 T<prev> S0`) any toolhead after its final print segment.
+         */
+        fun optimizeToolchangePreheating(
+            gcodeFile: File,
+            config: SliceConfig,
+            preheatLeadSeconds: Double = 20.0
+        ) {
+            val m = config.machineProfile
+            val toolCount = m.toolheadCount.coerceAtLeast(1)
+            if (m.postProcessMode == GcodePostProcessMode.PRUSA_STANDARD || toolCount <= 1) return
+            if (!gcodeFile.exists() || gcodeFile.length() == 0L) return
+
+            val materials = (0 until toolCount).map { config.toolheadMaterials[it] ?: MaterialPreset.PLA }
+            val temps = materials.map { it.nozzleTemp.coerceAtMost(m.maxNozzleTemp) }
+            val firstTemps = materials.map { it.firstLayerNozzleTemp.coerceAtMost(m.maxNozzleTemp) }
+
+            val checkpoints = ArrayList<TimeCheckpoint>(512)
+            val events = ArrayList<ToolSwitchEvent>(64)
+
+            var pastStartGcode = false
+            var inEndGcode = false
+            var sawCommandSinceLayerMarker = true
+            var layerIdx = -1
+            var isAbsoluteXyz = true
+            var curX = 0.0
+            var curY = 0.0
+            var curZ = 0.0
+            var curFeedMmPerSec = 50.0
+            var cumTimeSec = 0.0
+            var activeTool: Int? = null
+            var initialTool: Int? = null
+            val recentM104ByTool = mutableMapOf<Int, Int>()
+            var awaitingM109ForLastEvent = false
+
+            gcodeFile.bufferedReader(Charsets.UTF_8, 64 * 1024).useLines { lines ->
+                var lineIdx = 0
+                for (rawLine in lines) {
+                    val trimmed = rawLine.trim()
+                    if (trimmed.isEmpty()) {
+                        lineIdx++
+                        continue
+                    }
+
+                    if (trimmed.startsWith(";")) {
+                        when {
+                            trimmed.startsWith(";start_gcode end") -> pastStartGcode = true
+                            trimmed.startsWith(";end_gcode") || trimmed.startsWith("; prusaslicer_config = begin") -> {
+                                inEndGcode = true
+                            }
+                            trimmed.startsWith(";LAYER_CHANGE") || trimmed.startsWith(";LAYER:") -> {
+                                pastStartGcode = true
+                                if (sawCommandSinceLayerMarker) {
+                                    layerIdx++
+                                    sawCommandSinceLayerMarker = false
+                                }
+                            }
+                        }
+                        lineIdx++
+                        continue
+                    }
+
+                    sawCommandSinceLayerMarker = true
+                    if (inEndGcode) {
+                        lineIdx++
+                        continue
+                    }
+
+                    val code = trimmed.substringBefore(';').trim()
+                    if (code.isEmpty()) {
+                        lineIdx++
+                        continue
+                    }
+
+                    when {
+                        code == "G90" -> isAbsoluteXyz = true
+                        code == "G91" -> isAbsoluteXyz = false
+                        code.startsWith("M104") -> {
+                            val (t, _) = parseToolAndTempParams(code)
+                            if (t != null && t in 0 until toolCount) {
+                                recentM104ByTool[t] = lineIdx
+                            }
+                        }
+                        code.startsWith("M109") -> {
+                            if (awaitingM109ForLastEvent && events.isNotEmpty()) {
+                                val (t, temp) = parseToolAndTempParams(code)
+                                val lastEv = events.last()
+                                if (t == lastEv.nextTool && temp != null && temp > 0) {
+                                    lastEv.targetTemp = temp
+                                }
+                                awaitingM109ForLastEvent = false
+                            }
+                        }
+                        else -> {
+                            val toolMatch = TOOL_CMD_RE.matchEntire(code)
+                            if (toolMatch != null) {
+                                val nextTool = toolMatch.groupValues[1].toIntOrNull()
+                                if (nextTool != null && nextTool in 0 until toolCount) {
+                                    if (!pastStartGcode) {
+                                        activeTool = nextTool
+                                        if (initialTool == null) initialTool = nextTool
+                                    } else {
+                                        val prev = activeTool
+                                        if (prev != null && prev != nextTool) {
+                                            val defaultTarget = if (layerIdx <= 0) firstTemps[nextTool] else temps[nextTool]
+                                            events.add(
+                                                ToolSwitchEvent(
+                                                    switchLineIdx = lineIdx,
+                                                    prevTool = prev,
+                                                    nextTool = nextTool,
+                                                    timeSec = cumTimeSec,
+                                                    targetTemp = defaultTarget,
+                                                    cooldownLineIdx = recentM104ByTool[prev]
+                                                )
+                                            )
+                                            awaitingM109ForLastEvent = true
+                                        }
+                                        activeTool = nextTool
+                                        if (initialTool == null) initialTool = nextTool
+                                    }
+                                }
+                                recentM104ByTool.clear()
+                            } else if (code.startsWith("G0 ") || code.startsWith("G1 ") ||
+                                code.startsWith("G2 ") || code.startsWith("G3 ")
+                            ) {
+                                awaitingM109ForLastEvent = false
+                                recentM104ByTool.clear()
+
+                                if (pastStartGcode) {
+                                    val fVal = parseAxisToken(code, 'F')
+                                    if (fVal != null && fVal > 0.0) {
+                                        curFeedMmPerSec = (fVal / 60.0).coerceAtLeast(1.0)
+                                    }
+                                    val xVal = parseAxisToken(code, 'X')
+                                    val yVal = parseAxisToken(code, 'Y')
+                                    val zVal = parseAxisToken(code, 'Z')
+
+                                    val dx = if (xVal != null) (if (isAbsoluteXyz) xVal - curX else xVal) else 0.0
+                                    val dy = if (yVal != null) (if (isAbsoluteXyz) yVal - curY else yVal) else 0.0
+                                    val dz = if (zVal != null) (if (isAbsoluteXyz) zVal - curZ else zVal) else 0.0
+                                    if (xVal != null) curX = if (isAbsoluteXyz) xVal else curX + xVal
+                                    if (yVal != null) curY = if (isAbsoluteXyz) yVal else curY + yVal
+                                    if (zVal != null) curZ = if (isAbsoluteXyz) zVal else curZ + zVal
+
+                                    val dist = sqrt(dx * dx + dy * dy + dz * dz)
+                                    if (dist > 1e-6) {
+                                        if (checkpoints.isEmpty() || cumTimeSec - checkpoints.last().timeSec >= 0.5) {
+                                            checkpoints.add(TimeCheckpoint(lineIdx, cumTimeSec))
+                                        }
+                                        val overhead = if (code.startsWith("G2 ") || code.startsWith("G3 ")) 1.25 else 1.15
+                                        cumTimeSec += (dist / curFeedMmPerSec) * overhead
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    lineIdx++
+                }
+            }
+
+            if (events.isEmpty() || checkpoints.isEmpty()) return
+
+            val seenTools = mutableSetOf<Int>()
+            (initialTool ?: events.first().prevTool).let { seenTools.add(it) }
+            val suppressedCooldownForTool = mutableSetOf<Int>()
+            val injectBeforeLine = mutableMapOf<Int, MutableList<String>>()
+            val replaceLine = mutableMapOf<Int, String?>()
+
+            for (i in events.indices) {
+                val ev = events[i]
+                val isFirstUse = ev.nextTool !in seenTools
+                val wasKeptHot = ev.nextTool in suppressedCooldownForTool
+                if (isFirstUse || !wasKeptHot) {
+                    val leadSec = if (isFirstUse) preheatLeadSeconds + 10.0 else preheatLeadSeconds
+                    val lastParkedIdx = (i - 1 downTo 0).firstOrNull { events[it].prevTool == ev.nextTool }
+                    val minAllowedLine = if (lastParkedIdx != null) {
+                        events[lastParkedIdx].switchLineIdx + 1
+                    } else {
+                        checkpoints.first().lineIdx
+                    }
+                    val cutoffLine = ev.cooldownLineIdx ?: ev.switchLineIdx
+                    val targetTime = ev.timeSec - leadSec
+
+                    var chosenCp: TimeCheckpoint? = null
+                    var firstValidCp: TimeCheckpoint? = null
+                    for (cp in checkpoints) {
+                        if (cp.lineIdx < minAllowedLine) continue
+                        if (cp.lineIdx >= cutoffLine) break
+                        if (firstValidCp == null) firstValidCp = cp
+                        if (cp.timeSec >= targetTime) {
+                            chosenCp = cp
+                            break
+                        }
+                    }
+                    val injectCp = chosenCp ?: firstValidCp
+                    if (injectCp != null) {
+                        injectBeforeLine.getOrPut(injectCp.lineIdx) { mutableListOf() }.add(
+                            "M104 T${ev.nextTool} S${ev.targetTemp} ; preheat T${ev.nextTool} (${leadSec.toInt()}s lookahead)"
+                        )
+                    }
+                }
+                seenTools.add(ev.nextTool)
+                suppressedCooldownForTool.remove(ev.nextTool)
+
+                val nextUse = (i + 1 until events.size)
+                    .firstOrNull { events[it].nextTool == ev.prevTool }
+                    ?.let { events[it] }
+                if (nextUse == null) {
+                    val msg = "M104 T${ev.prevTool} S0 ; tool T${ev.prevTool} finished"
+                    if (ev.cooldownLineIdx != null) {
+                        replaceLine[ev.cooldownLineIdx] = msg
+                    } else {
+                        injectBeforeLine.getOrPut(ev.switchLineIdx) { mutableListOf() }.add(msg)
+                    }
+                } else if (nextUse.timeSec - ev.timeSec <= preheatLeadSeconds) {
+                    if (ev.cooldownLineIdx != null) {
+                        replaceLine[ev.cooldownLineIdx] = null
+                    }
+                    suppressedCooldownForTool.add(ev.prevTool)
+                }
+            }
+
+            if (injectBeforeLine.isEmpty() && replaceLine.isEmpty()) return
+
+            val tmpFile = File(gcodeFile.parentFile, "${gcodeFile.name}.preheat.tmp")
+            tmpFile.bufferedWriter(Charsets.UTF_8, 64 * 1024).use { out ->
+                gcodeFile.bufferedReader(Charsets.UTF_8, 64 * 1024).useLines { lines ->
+                    var lineIdx = 0
+                    for (rawLine in lines) {
+                        injectBeforeLine[lineIdx]?.forEach { injected ->
+                            out.write(injected)
+                            out.newLine()
+                        }
+                        if (lineIdx in replaceLine) {
+                            val replacement = replaceLine[lineIdx]
+                            if (replacement != null) {
+                                out.write(replacement)
+                                out.newLine()
+                            }
+                        } else {
+                            out.write(rawLine)
+                            out.newLine()
+                        }
+                        lineIdx++
+                    }
                 }
             }
             if (tmpFile.exists() && tmpFile.length() > 0) {
@@ -1140,7 +1449,7 @@ class ForgeSlicerRunner(private val context: Context) {
                 "brim_type" to if (p.adhesion == AdhesionMode.BRIM) "outer_only" else "no_brim",
                 "skirt_loops" to if (p.adhesion == AdhesionMode.SKIRT) "2" else "0",
                 "enable_arc_fitting" to "enabled",
-                "ooze_prevention" to if (toolCount > 1 && usedToolheads.size > 1) "1" else "0",
+                "ooze_prevention" to "0",
                 "printable_area" to m.bedShapeString,
                 "printable_height" to m.bedHeightMm.toInt().toString(),
                 "printer_model" to m.modelName,
@@ -1337,6 +1646,7 @@ class ForgeSlicerRunner(private val context: Context) {
 
                 onProgress(SliceProgress("Formatting G-code...", 0.97f))
                 applyVirtualColorMixToGcode(outputGcode, config)
+                optimizeToolchangePreheating(outputGcode, config)
                 val preMetrics = scanPrePostProcessMetrics(outputGcode)
                 val layerCount = preMetrics.layerCount
                 val mmPerTool = nativeResult.usedFilamentMmPerExtruder

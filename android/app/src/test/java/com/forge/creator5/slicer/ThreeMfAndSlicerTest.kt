@@ -111,7 +111,9 @@ class ThreeMfAndSlicerTest {
         assertTrue(profile.printerOptions["start_gcode"].orEmpty().contains("SET_PRESSURE_ADVANCE"))
         assertTrue(profile.printerOptions["end_gcode"].orEmpty().contains("M104 T3 S0"))
         val toolchangeGcode = profile.printerOptions["toolchange_gcode"].orEmpty()
+        assertTrue(toolchangeGcode.contains("M104 T[next_extruder]"))
         assertTrue(toolchangeGcode.contains("T[next_extruder]"))
+        assertTrue(toolchangeGcode.indexOf("M104 T[next_extruder]") < toolchangeGcode.indexOf("\nT[next_extruder]"))
         assertTrue(toolchangeGcode.contains("M104 T[previous_extruder] S{idle_temperature[previous_extruder]}"))
         assertTrue(toolchangeGcode.contains("M109 T[next_extruder]"))
         assertTrue(toolchangeGcode.contains("SET_PRESSURE_ADVANCE"))
@@ -131,7 +133,7 @@ class ThreeMfAndSlicerTest {
         assertEquals("500", profile.printOptions["first_layer_acceleration"])
         assertEquals("1", profile.printOptions["only_retract_when_crossing_perimeters"])
         assertEquals("emit_center", profile.printOptions["arc_fitting"])
-        assertEquals("1", profile.printOptions["ooze_prevention"])
+        assertEquals("0", profile.printOptions["ooze_prevention"])
         assertEquals("0", profile.printOptions["skirts"])
         assertEquals("6", profile.printOptions["brim_width"])
         assertEquals("1", profile.printOptions["support_material"])
@@ -146,8 +148,8 @@ class ThreeMfAndSlicerTest {
         assertEquals("1", profile.printOptions["wipe_tower_no_sparse_layers"])
         assertEquals("0", profile.printOptions["wipe_tower_cone_angle"])
         assertEquals("160%", profile.printOptions["wipe_tower_extra_spacing"])
-        assertEquals("0.02", profile.printOptions["resolution"])
-        assertEquals("0.02", profile.printOptions["gcode_resolution"])
+        assertEquals("0", profile.printOptions["resolution"])
+        assertEquals("0.0125", profile.printOptions["gcode_resolution"])
         assertEquals("0.049", profile.printOptions["slice_closing_radius"])
         assertTrue((profile.printOptions["threads"]?.toIntOrNull() ?: 0) in 2..6)
 
@@ -1570,6 +1572,101 @@ class ThreeMfAndSlicerTest {
             assertEquals(0, bodyL2)
             assertEquals(3, eyesL2)
             assertFalse(lines.any { it.contains("{if ") })
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun optimizeToolchangePreheating_injectsLookaheadSkipsShortCooldownAndShutsOffFinishedTool() {
+        val dir = Files.createTempDirectory("forge_preheat_opt").toFile()
+        try {
+            val gcode = File(dir, "preheat.gcode")
+            val sb = StringBuilder()
+            sb.appendLine(";start_gcode")
+            sb.appendLine("M104 T0 S220")
+            sb.appendLine("T0")
+            sb.appendLine("M109 T0 S220")
+            sb.appendLine(";start_gcode end")
+            sb.appendLine("G90")
+            sb.appendLine("M83")
+            sb.appendLine(";LAYER_CHANGE")
+            sb.appendLine(";Z:0.25")
+            sb.appendLine("G1 X0 Y0 F600")
+            sb.appendLine(";LAYER_CHANGE")
+            sb.appendLine(";Z:0.45")
+
+            var x = 0
+            // ~46s of T0 printing (40 x 10mm at F600 = 10mm/s)
+            repeat(40) {
+                x += 10
+                sb.appendLine("G1 X$x Y0 E0.5 F600")
+            }
+            // Switch 0: T0 -> T1 (followed by short ~5.75s T1 block)
+            sb.appendLine("M104 T0 S130")
+            sb.appendLine("M104 T1 S210")
+            sb.appendLine("T1")
+            sb.appendLine("M109 T1 S210")
+            repeat(5) {
+                x += 10
+                sb.appendLine("G1 X$x Y10 E0.5 F600")
+            }
+            // Switch 1: T1 -> T0 (followed by long ~40s T0 block)
+            sb.appendLine("M104 T1 S130")
+            sb.appendLine("M104 T0 S210")
+            sb.appendLine("T0")
+            sb.appendLine("M109 T0 S210")
+            repeat(35) {
+                x += 10
+                sb.appendLine("G1 X$x Y0 E0.5 F600")
+            }
+            // Switch 2: T0 -> T1 (followed by short ~5.75s T1 block)
+            sb.appendLine("M104 T0 S130")
+            sb.appendLine("M104 T1 S210")
+            sb.appendLine("T1")
+            sb.appendLine("M109 T1 S210")
+            repeat(5) {
+                x += 10
+                sb.appendLine("G1 X$x Y10 E0.5 F600")
+            }
+            // Switch 3: T1 -> T0 (final T1 retirement)
+            sb.appendLine("M104 T1 S130")
+            sb.appendLine("M104 T0 S210")
+            sb.appendLine("T0")
+            sb.appendLine("M109 T0 S210")
+            sb.appendLine(";end_gcode")
+            sb.appendLine("M104 T0 S0")
+
+            gcode.writeText(sb.toString())
+
+            val partA = MeshPart("1", "Body", File(dir, "a.stl"), 12, BoundingBox(0f, 0f, 0f, 20f, 20f, 20f), toolhead = 0)
+            val partB = MeshPart("2", "Eyes", File(dir, "b.stl"), 12, BoundingBox(5f, 5f, 5f, 8f, 8f, 8f), toolhead = 1)
+            val cfg = SliceConfig(
+                parts = listOf(partA, partB),
+                machineProfile = BuiltInProfiles.CREATOR_5,
+                printProfile = BuiltInProfiles.STANDARD
+            )
+
+            ForgeSlicerRunner.optimizeToolchangePreheating(gcode, cfg, preheatLeadSeconds = 20.0)
+            val outLines = gcode.readLines()
+
+            val startEndIdx = outLines.indexOfFirst { it.startsWith(";start_gcode end") }
+            val preheat1Idx = outLines.indexOfFirst { it.contains("preheat T1 (30s lookahead)") }
+            val firstT1SwitchIdx = outLines.indexOfFirst { it.trim() == "T1" }
+            val secondSwitchIdx = outLines.withIndex().first { it.index > firstT1SwitchIdx && it.value.trim() == "T0" }.index
+            val preheat2Idx = outLines.indexOfFirst { it.contains("preheat T1 (20s lookahead)") }
+            val secondT1SwitchIdx = outLines.withIndex().first { it.index > firstT1SwitchIdx && it.value.trim() == "T1" }.index
+
+            assertTrue("First T1 preheat should be injected after start_gcode end", preheat1Idx > startEndIdx)
+            assertTrue("First T1 preheat should appear before first T1 switch", preheat1Idx < firstT1SwitchIdx)
+            assertTrue("Second T1 preheat should appear after T1 parked", preheat2Idx > secondSwitchIdx)
+            assertTrue("Second T1 preheat should appear before second T1 switch", preheat2Idx < secondT1SwitchIdx)
+
+            // Short T1 eye gaps keep T0 hot (both M104 T0 S130 cooldowns removed)
+            assertEquals(0, outLines.count { it.trim() == "M104 T0 S130" })
+            // Long T0 gap cools T1 to 130, and final T1 switch shuts T1 completely off (S0)
+            assertEquals(1, outLines.count { it.trim() == "M104 T1 S130" })
+            assertEquals(1, outLines.count { it.contains("M104 T1 S0 ; tool T1 finished") })
         } finally {
             dir.deleteRecursively()
         }
